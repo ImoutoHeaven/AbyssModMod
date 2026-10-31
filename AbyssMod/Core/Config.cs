@@ -183,7 +183,7 @@ namespace AbyssMod
                 "General",
                 "BattleSessionProbe",
                 false,
-                "F11 战斗 session 探针：记录开始、挂起和多次恢复响应"
+                "战斗结算探针：记录结算 payload、掉落补全与收尾响应，不需开启 Auto-SL"
             );
             BattleSessionAutoSL = Plugin.ConfigFile.Bind(
                 "General",

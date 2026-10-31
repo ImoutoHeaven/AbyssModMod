@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### 修復 / Fixed
+
+- **Mining 結算漏記**：結算探針改為覆蓋全部 `CreateStageResults` 實作（含 `MiningEventBattleEndRecord`），mining 結算重新輸出 `[F11][SettlementProbe]` 行；該路徑對 `drop_items` 只讀
+- **補丁清單與安裝同源**：安裝計畫成為唯一來源，啟動前校驗會報出「掃描到但未安裝」的補丁類
+
+### 變更 / Changed
+
+- **`BattleSessionProbe` 含義收窄**：該開關現在只控制戰鬥結算探針（`[F11][SettlementProbe]` 的 payload、掉落補全與收尾響應）；先前從未安裝的 HTTP 探針（`[F11][BattleProbe]`）已移除
+
+---
+
 ## [1.2.0] - 2026-06-23
 
 ### 新增 / Added

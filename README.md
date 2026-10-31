@@ -117,7 +117,7 @@ Language = zh_Hans
 | `SoundCaution`      | `false` | 是否彈出音量提醒       |
 | `VoiceInterruption` | `false` | 是否啟用語音中斷       |
 | `TitleMovie`        | `true`  | 是否播放標題動畫       |
-| `BattleSessionProbe` | `false` | 記錄戰鬥 session 的開始、掛起與恢復響應；僅供診斷 |
+| `BattleSessionProbe` | `false` | 記錄戰鬥結算 payload、掉落補全與收尾響應；僅供診斷 |
 | `BattleSessionAutoSL` | `false` | F11 Auto-SL 開關；支援 Normal、Idle Exploration 與 Nether，命中目標後才初始化戰鬥模型 |
 | `BattleSessionAutoSLCooldown` | `4.0` | 重投鏈中每個後續 API 請求前的冷卻秒數；必須大於或等於 `0`，不建議低於預設值 |
 

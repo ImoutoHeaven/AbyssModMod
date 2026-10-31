@@ -178,7 +178,7 @@ public static class PatchPreflightPolicy
             ? string.Empty
             : "(" + string.Join(", ", spec.ArgumentTypes.Select(t => t.FullName)) + ")");
 
-    private static Type? FindType(IEnumerable<Assembly> assemblies, string fullName)
+    public static Type? FindType(IEnumerable<Assembly> assemblies, string fullName)
     {
         foreach (Assembly assembly in assemblies)
         {

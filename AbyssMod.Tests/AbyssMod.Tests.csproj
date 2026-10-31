@@ -50,6 +50,8 @@
     <Compile Include="..\AbyssMod\Services\ConfigAutoReloadState.cs" Link="ConfigAutoReloadState.cs" />
     <Compile Include="..\AbyssMod\Core\UpstreamTranslationPolicy.cs" Link="UpstreamTranslationPolicy.cs" />
     <Compile Include="..\AbyssMod\Patches\PatchPreflightPolicy.cs" Link="PatchPreflightPolicy.cs" />
+    <Compile Include="..\AbyssMod\Patches\PatchRegistrationPolicy.cs" Link="PatchRegistrationPolicy.cs" />
+    <Compile Include="..\AbyssMod\Patches\StageResultsPatchTargets.cs" Link="StageResultsPatchTargets.cs" />
     <Compile Include="..\AbyssMod\Models\Manifest.cs" Link="Manifest.cs" />
   </ItemGroup>
 </Project>

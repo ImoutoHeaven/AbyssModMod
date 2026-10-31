@@ -9,8 +9,8 @@ using HarmonyLib;
 namespace AbyssMod.Patches;
 
 /// <summary>
-/// 补丁清单：由程序集扫描而非手工登记得出，因此新增补丁类会自动纳入启动前校验，
-/// 不存在“忘记登记导致漏检”的漂移。判定标准与 Harmony 一致：类型或方法带
+/// 补丁清单：由 <see cref="PatchInstallPlan"/> 派生，与运行时安装使用同一份条目，
+/// 因此“被校验但从未安装”在结构上不可能发生。判定标准与 Harmony 一致：类型或方法带
 /// Harmony 属性，或声明了 TargetMethod / TargetMethods 运行时目录解析。
 /// </summary>
 public static class PatchInventory
@@ -18,11 +18,11 @@ public static class PatchInventory
     private static readonly Lazy<IReadOnlyList<Type>> Scanned = new(ScanPatchClasses);
 
     /// <summary>全部参与安装的补丁类，含按配置条件安装的那些。</summary>
-    public static IReadOnlyList<Type> PatchClasses => Scanned.Value;
+    public static IReadOnlyList<Type> PatchClasses => PatchInstallPlan.PatchClasses;
 
     /// <summary>目标由运行时目录解析的补丁类，必须实际调用解析器才能确认当前是否满足约束。</summary>
-    public static IReadOnlyList<Type> DynamicTargetClasses { get; } = Scanned
-        .Value.Where(HasDynamicTargetProvider)
+    public static IReadOnlyList<Type> DynamicTargetClasses { get; } = PatchInstallPlan
+        .PatchClasses.Where(HasDynamicTargetProvider)
         .ToArray();
 
     /// <summary>把 Harmony 注解展开为待校验目标清单（不含运行时目录解析的目标）。</summary>
@@ -33,6 +33,32 @@ public static class PatchInventory
             AddAttributeSpecs(patchClass, specs);
         return specs;
     }
+
+    /// <summary>
+    /// 固定声明的结算记录目标：即使运行时目录解析成功，这些类型也必须继续存在并
+    /// 自行声明 CreateStageResults，否则视为覆盖缺口。
+    /// </summary>
+    public static IReadOnlyList<PatchPreflightPolicy.PatchTargetSpec> PinnedTargetSpecs()
+    {
+        string label = PatchRegistrationPolicy.Label(
+            typeof(BattleSettlementPayloadProbePatch)
+        );
+        return StageResultsPatchTargets
+            .PinnedDeclaringTypes.Select(
+                (typeName, index) =>
+                    new PatchPreflightPolicy.PatchTargetSpec(
+                        label,
+                        "pinned#" + (index + 1),
+                        typeName,
+                        StageResultsPatchTargets.MethodName
+                    )
+            )
+            .ToArray();
+    }
+
+    /// <summary>程序集扫描得到的补丁类键（命名空间全名）；用于与安装计划做双向比对。</summary>
+    public static IReadOnlyList<string> ScannedPatchClassKeys() =>
+        Scanned.Value.Select(PatchRegistrationPolicy.Key).ToArray();
 
     private static List<Type> ScanPatchClasses()
     {
@@ -154,8 +180,7 @@ public static class PatchInventory
         }
     }
 
-    private static string ClassLabel(Type type) =>
-        type.DeclaringType == null ? type.Name : type.DeclaringType.Name + "+" + type.Name;
+    private static string ClassLabel(Type type) => PatchRegistrationPolicy.Label(type);
 
     /// <summary>HarmonyMethod 的只读镜像，避免在策略层直接依赖 HarmonyLib。</summary>
     private readonly struct HarmonyTarget

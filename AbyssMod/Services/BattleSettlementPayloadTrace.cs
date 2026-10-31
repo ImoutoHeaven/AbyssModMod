@@ -102,7 +102,15 @@ public static class BattleSettlementPayloadTrace
         CaptureAccepted("nether", source, attempt, response, rootItems, targetItems);
     }
 
-    public static void CompleteAndLogExplorationStageResults(ExplorationStageResults results)
+    /// <summary>
+    /// 记录（并在允许时补全）探索类结算的 stage_results。
+    /// <paramref name="allowCompletion"/> 由声明类型决定，不依赖 mode 字符串：
+    /// 未登记的记录类型在这条路径上只读，不会改写 drop_items。
+    /// </summary>
+    public static void CompleteAndLogExplorationStageResults(
+        ExplorationStageResults results,
+        bool allowCompletion
+    )
     {
         if (results == null)
         {
@@ -117,7 +125,8 @@ public static class BattleSettlementPayloadTrace
         lock (Sync)
             snapshot = _accepted;
 
-        if (Config.BattleSessionAutoSL.Value
+        if (allowCompletion
+            && Config.BattleSessionAutoSL.Value
             && snapshot != null
             && (snapshot.Mode == "exploration" || snapshot.Mode == "idle-exploration")
             && (snapshot.TargetChests.Count != 0
