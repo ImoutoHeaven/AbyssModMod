@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net.Http;
 using System.Text.Json.Serialization;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace AbyssMod.Services;
 
@@ -10,6 +12,14 @@ internal enum TranslationFailureDisposition
 {
     FastRetry,
     PeriodicOnly,
+}
+
+internal enum TranslationPriority
+{
+    Background = 0,
+    Foreground = 1,
+    Novel = 2,
+    Urgent = 3,
 }
 
 internal enum TranslationReservationStatus
@@ -48,7 +58,7 @@ internal sealed class PendingTranslation
     public bool InFlight { get; set; }
 
     [JsonIgnore]
-    public bool Foreground { get; set; }
+    public TranslationPriority Priority { get; set; }
 
     [JsonIgnore]
     public int QueueVersion { get; set; }
@@ -64,7 +74,7 @@ internal sealed class PendingTranslation
 }
 
 /// <summary>
-/// Owns pending translation state and two FIFO queues. All mutable state is protected
+/// Owns pending translation state and priority FIFO queues. All mutable state is protected
 /// by one lock so game-thread enqueueing and background dispatching cannot duplicate work.
 /// </summary>
 internal sealed class TranslationQueue
@@ -74,9 +84,12 @@ internal sealed class TranslationQueue
     private readonly object _lock = new();
     private readonly Dictionary<string, PendingTranslation> _pending = new(StringComparer.Ordinal);
     private readonly HashSet<string> _reservations = new(StringComparer.Ordinal);
+    private readonly Queue<TranslationJob> _urgent = new();
+    private readonly Queue<TranslationJob> _novel = new();
     private readonly Queue<TranslationJob> _foreground = new();
     private readonly Queue<TranslationJob> _background = new();
     private int _foregroundDequeuesSinceBackground;
+    private int _novelDequeuesSinceForeground;
 
     public int Count
     {
@@ -92,7 +105,19 @@ internal sealed class TranslationQueue
         get
         {
             lock (_lock)
-                return _foreground.Count > 0 || _background.Count > 0;
+                return HasValidEntryNoLock(_urgent)
+                    || HasValidEntryNoLock(_novel)
+                    || HasValidEntryNoLock(_foreground)
+                    || HasValidEntryNoLock(_background);
+        }
+    }
+
+    public bool HasUrgentWork
+    {
+        get
+        {
+            lock (_lock)
+                return HasValidEntryNoLock(_urgent);
         }
     }
 
@@ -104,11 +129,26 @@ internal sealed class TranslationQueue
         string category,
         bool foreground,
         Func<bool> isCompleted
+    ) =>
+        Enqueue(
+            template,
+            category,
+            foreground ? TranslationPriority.Foreground : TranslationPriority.Background,
+            isCompleted
+        );
+
+    public bool Enqueue(
+        string template,
+        string category,
+        TranslationPriority priority,
+        Func<bool> isCompleted
     )
     {
         lock (_lock)
         {
-            if (_reservations.Contains(template) || isCompleted())
+            if (isCompleted())
+                return false;
+            if (_reservations.Contains(template) && priority < TranslationPriority.Urgent)
                 return false;
 
             if (!_pending.TryGetValue(template, out var pending))
@@ -117,7 +157,7 @@ internal sealed class TranslationQueue
                 _pending.Add(template, pending);
             }
 
-            return EnqueueNoLock(template, pending, foreground);
+            return EnqueueNoLock(template, pending, priority);
         }
     }
 
@@ -137,9 +177,14 @@ internal sealed class TranslationQueue
                 status = TranslationReservationStatus.AlreadyCached;
                 return false;
             }
+            if (_reservations.Contains(template))
+            {
+                status = TranslationReservationStatus.AlreadyReserved;
+                return false;
+            }
             if (_pending.TryGetValue(template, out var pending))
             {
-                if (!pending.InFlight)
+                if (!pending.InFlight && pending.Priority < TranslationPriority.Urgent)
                 {
                     _pending.Remove(template);
                     _reservations.Add(template);
@@ -148,11 +193,6 @@ internal sealed class TranslationQueue
                 }
 
                 status = TranslationReservationStatus.AlreadyPending;
-                return false;
-            }
-            if (_reservations.Contains(template))
-            {
-                status = TranslationReservationStatus.AlreadyReserved;
                 return false;
             }
 
@@ -168,10 +208,13 @@ internal sealed class TranslationQueue
             _reservations.Remove(template);
     }
 
-    public bool ContainsPending(string template)
+    public void CompleteCached(string template)
     {
         lock (_lock)
-            return _pending.ContainsKey(template);
+        {
+            if (_pending.TryGetValue(template, out var pending) && !pending.InFlight)
+                _pending.Remove(template);
+        }
     }
 
     public bool EnqueueContextual(
@@ -195,7 +238,11 @@ internal sealed class TranslationQueue
                 _pending.Add(key, pending);
             }
 
-            return EnqueueNoLock(key, pending, foreground);
+            return EnqueueNoLock(
+                key,
+                pending,
+                foreground ? TranslationPriority.Foreground : TranslationPriority.Background
+            );
         }
     }
 
@@ -264,7 +311,7 @@ internal sealed class TranslationQueue
             if (pending.FastRetryCount < Math.Max(0, fastRetryCount))
             {
                 pending.FastRetryCount++;
-                EnqueueNoLock(job.Key, pending, foreground: false);
+                EnqueueNoLock(job.Key, pending, TranslationPriority.Background);
                 return TranslationFailureDisposition.FastRetry;
             }
 
@@ -288,7 +335,7 @@ internal sealed class TranslationQueue
         {
             var queued = 0;
             foreach (var item in _pending)
-                if (EnqueueNoLock(item.Key, item.Value, foreground: false))
+                if (EnqueueNoLock(item.Key, item.Value, TranslationPriority.Background))
                     queued++;
             return queued;
         }
@@ -306,16 +353,21 @@ internal sealed class TranslationQueue
             return _pending.ToDictionary(pair => pair.Key, pair => pair.Value.Clone(), StringComparer.Ordinal);
     }
 
-    private bool EnqueueNoLock(string template, PendingTranslation pending, bool foreground)
+    private bool EnqueueNoLock(
+        string template,
+        PendingTranslation pending,
+        TranslationPriority priority
+    )
     {
+        bool foreground = priority >= TranslationPriority.Foreground;
         if (pending.InFlight || (foreground && pending.PeriodicOnly))
             return false;
 
-        if (pending.Queued && (!foreground || pending.Foreground))
+        if (pending.Queued && priority <= pending.Priority)
             return false;
 
         pending.Queued = true;
-        pending.Foreground = foreground;
+        pending.Priority = priority;
         pending.QueueVersion++;
         var job = new TranslationJob(
             template,
@@ -324,24 +376,73 @@ internal sealed class TranslationQueue
             pending.ContextPath,
             pending.QueueVersion
         );
-        if (foreground)
-            _foreground.Enqueue(job);
-        else
-            _background.Enqueue(job);
+        GetQueueNoLock(priority).Enqueue(job);
         return true;
+    }
+
+    private Queue<TranslationJob> GetQueueNoLock(TranslationPriority priority) =>
+        priority switch
+        {
+            TranslationPriority.Urgent => _urgent,
+            TranslationPriority.Novel => _novel,
+            TranslationPriority.Foreground => _foreground,
+            _ => _background,
+        };
+
+    private bool HasValidEntryNoLock(Queue<TranslationJob> queue)
+    {
+        while (queue.TryPeek(out var candidate))
+        {
+            if (_pending.TryGetValue(candidate.Key, out var pending)
+                && pending.Queued
+                && !pending.InFlight
+                && pending.QueueVersion == candidate.QueueVersion)
+                return true;
+
+            queue.Dequeue();
+        }
+        return false;
     }
 
     private bool TryTakeNoLock(out TranslationJob job, out bool foreground)
     {
-        if (_foreground.Count > 0
-            && (_background.Count == 0 || _foregroundDequeuesSinceBackground < ForegroundBurstLimit))
+        if (HasValidEntryNoLock(_urgent))
         {
-            job = _foreground.Dequeue();
+            job = _urgent.Dequeue();
             foreground = true;
             return true;
         }
 
-        if (_background.Count > 0)
+        bool hasBackground = HasValidEntryNoLock(_background);
+        if (!hasBackground || _foregroundDequeuesSinceBackground < ForegroundBurstLimit)
+        {
+            bool hasNovel = HasValidEntryNoLock(_novel);
+            bool hasForeground = HasValidEntryNoLock(_foreground);
+            if (hasNovel && (!hasForeground || _novelDequeuesSinceForeground < ForegroundBurstLimit))
+            {
+                job = _novel.Dequeue();
+                _novelDequeuesSinceForeground++;
+                foreground = true;
+                return true;
+            }
+
+            if (hasForeground)
+            {
+                job = _foreground.Dequeue();
+                _novelDequeuesSinceForeground = 0;
+                foreground = true;
+                return true;
+            }
+
+            if (hasNovel)
+            {
+                job = _novel.Dequeue();
+                foreground = true;
+                return true;
+            }
+        }
+
+        if (hasBackground)
         {
             job = _background.Dequeue();
             foreground = false;
@@ -371,10 +472,60 @@ internal sealed class RequestStartRateLimiter
     }
 }
 
+internal sealed class TranslationReservationScope : IDisposable
+{
+    private readonly TranslationQueue _queue;
+    private readonly object _lock = new();
+    private readonly HashSet<string> _owned;
+
+    public TranslationReservationScope(TranslationQueue queue, IEnumerable<string> templates)
+    {
+        _queue = queue;
+        _owned = new HashSet<string>(templates, StringComparer.Ordinal);
+    }
+
+    public void Release(IEnumerable<string> templates)
+    {
+        var toRelease = new List<string>();
+        lock (_lock)
+        {
+            foreach (string template in templates)
+            {
+                if (_owned.Remove(template))
+                    toRelease.Add(template);
+            }
+        }
+
+        foreach (string template in toRelease)
+            _queue.ReleaseReservation(template);
+    }
+
+    public void Dispose()
+    {
+        string[] remaining;
+        lock (_lock)
+        {
+            if (_owned.Count == 0)
+                return;
+            remaining = _owned.ToArray();
+            _owned.Clear();
+        }
+
+        foreach (string template in remaining)
+            _queue.ReleaseReservation(template);
+    }
+}
+
 internal sealed class RequestInFlightGate
 {
     private readonly object _lock = new();
     private int _count;
+
+    public bool HasAvailableSlot(int maximumInFlight)
+    {
+        lock (_lock)
+            return _count < Math.Max(1, maximumInFlight);
+    }
 
     public bool TryAcquire(int maximumInFlight)
     {
@@ -394,6 +545,246 @@ internal sealed class RequestInFlightGate
             if (_count > 0)
                 _count--;
         }
+    }
+}
+
+internal sealed class ScriptAttemptCoordinator
+{
+    private readonly RequestInFlightGate _gate;
+    private readonly TranslationQueue _queue;
+    private int _waitingCount;
+
+    public ScriptAttemptCoordinator(RequestInFlightGate gate, TranslationQueue queue)
+    {
+        _gate = gate;
+        _queue = queue;
+    }
+
+    public bool ShouldDeferNonUrgentDispatch =>
+        Volatile.Read(ref _waitingCount) > 0 && !_queue.HasUrgentWork;
+
+    public async Task<(bool Executed, bool PreemptedByUrgent, T Result)> RunAttemptAsync<T>(
+        Func<int> maximumInFlight,
+        TimeSpan urgentPreemptGracePeriod,
+        Func<bool> isActive,
+        Func<CancellationToken, Task<T>> executeAsync
+    )
+    {
+        bool acquired = false;
+        while (isActive())
+        {
+            if (_queue.HasUrgentWork)
+            {
+                await Task.Delay(15).ConfigureAwait(false);
+                continue;
+            }
+
+            Interlocked.Increment(ref _waitingCount);
+            try
+            {
+                while (isActive() && !_queue.HasUrgentWork)
+                {
+                    if (_gate.TryAcquire(Math.Max(1, maximumInFlight())))
+                    {
+                        acquired = true;
+                        break;
+                    }
+                    await Task.Delay(10).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _waitingCount);
+            }
+
+            if (acquired)
+                break;
+        }
+
+        if (!acquired || !isActive())
+        {
+            if (acquired)
+                _gate.Release();
+            return (false, false, default);
+        }
+
+        using var preemptCts = new CancellationTokenSource();
+        using var doneCts = new CancellationTokenSource();
+        int preempted = 0;
+        Task monitorTask = MonitorUrgentContentionAsync(
+            maximumInFlight,
+            urgentPreemptGracePeriod,
+            isActive,
+            () =>
+            {
+                Interlocked.Exchange(ref preempted, 1);
+                try
+                {
+                    preemptCts.Cancel();
+                }
+                catch (ObjectDisposedException) { }
+            },
+            doneCts.Token
+        );
+
+        try
+        {
+            T result = await executeAsync(preemptCts.Token).ConfigureAwait(false);
+            return (true, false, result);
+        }
+        catch (OperationCanceledException) when (Volatile.Read(ref preempted) == 1)
+        {
+            return (true, true, default);
+        }
+        finally
+        {
+            doneCts.Cancel();
+            try
+            {
+                await monitorTask.ConfigureAwait(false);
+            }
+            catch { }
+            _gate.Release();
+        }
+    }
+
+    private async Task MonitorUrgentContentionAsync(
+        Func<int> maximumInFlight,
+        TimeSpan gracePeriod,
+        Func<bool> isActive,
+        Action onPreempt,
+        CancellationToken stopToken
+    )
+    {
+        DateTimeOffset? blockedSince = null;
+        while (!stopToken.IsCancellationRequested && isActive())
+        {
+            bool urgentBlocked = _queue.HasUrgentWork
+                && !_gate.HasAvailableSlot(Math.Max(1, maximumInFlight()));
+            if (urgentBlocked)
+            {
+                var now = DateTimeOffset.UtcNow;
+                blockedSince ??= now;
+                if (now - blockedSince.Value >= gracePeriod)
+                {
+                    onPreempt();
+                    return;
+                }
+            }
+            else
+            {
+                blockedSince = null;
+            }
+
+            try
+            {
+                await Task.Delay(20, stopToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+        }
+    }
+
+    public async Task<(bool Succeeded, string FallbackReason, int Attempts)> ExecuteBatchWithRetriesAsync(
+        NovelScriptTranslationBatch batch,
+        int maximumAttempts,
+        Func<int> maximumInFlight,
+        TimeSpan urgentPreemptGracePeriod,
+        Func<bool> isActive,
+        Func<int, string, CancellationToken, Task<string>> sendPromptAsync,
+        Func<int, Dictionary<string, string>, bool> tryCommitTranslations,
+        Func<int, bool, string, int> onRetryScheduled,
+        Action<int, string> onRejected = null,
+        Action<int, Exception> onRequestException = null,
+        Action<int> onPreempted = null
+    )
+    {
+        string fallbackReason = "request-failed";
+        int attempts = 0;
+
+        for (int attempt = 1; attempt <= maximumAttempts && isActive(); attempt++)
+        {
+            attempts = attempt;
+            bool preempted = false;
+            string previousFailure = attempt == 1 || fallbackReason == "preempted-by-urgent"
+                ? null
+                : fallbackReason;
+            string requestPrompt = NovelScriptTranslationProtocol.BuildRetryPrompt(
+                batch.Prompt,
+                previousFailure
+            );
+
+            try
+            {
+                var outcome = await RunAttemptAsync(
+                    maximumInFlight,
+                    urgentPreemptGracePeriod,
+                    isActive,
+                    ct => sendPromptAsync(attempt, requestPrompt, ct)
+                ).ConfigureAwait(false);
+
+                if (!outcome.Executed || !isActive())
+                    return (false, "cancelled", attempts);
+
+                if (outcome.PreemptedByUrgent)
+                {
+                    preempted = true;
+                    fallbackReason = "preempted-by-urgent";
+                    onPreempted?.Invoke(attempt);
+                }
+                else if (!batch.TryParseResponse(
+                        outcome.Result,
+                        out var translations,
+                        out string rejectionReason
+                    ))
+                {
+                    fallbackReason = rejectionReason;
+                    onRejected?.Invoke(attempt, rejectionReason);
+                }
+                else if (!tryCommitTranslations(attempt, translations))
+                {
+                    fallbackReason = "persist-failed";
+                }
+                else
+                {
+                    return (true, "ok", attempts);
+                }
+            }
+            catch (Exception ex)
+            {
+                fallbackReason = "request-exception";
+                onRequestException?.Invoke(attempt, ex);
+            }
+
+            if (attempt < maximumAttempts && isActive())
+            {
+                int retryDelayMs = onRetryScheduled(attempt, preempted, fallbackReason);
+                if (retryDelayMs > 0)
+                    await Task.Delay(retryDelayMs).ConfigureAwait(false);
+            }
+        }
+
+        return (false, fallbackReason, attempts);
+    }
+}
+
+internal static class MachineTranslationHttp
+{
+    public static async Task<(int StatusCode, bool IsSuccess, string Body)> SendAndReadBodyAsync(
+        HttpClient client,
+        HttpRequestMessage request,
+        CancellationToken cancellationToken = default
+    )
+    {
+        using var response = await client
+            .SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken)
+            .ConfigureAwait(false);
+        string body = await response.Content
+            .ReadAsStringAsync(cancellationToken)
+            .ConfigureAwait(false);
+        return ((int)response.StatusCode, response.IsSuccessStatusCode, body);
     }
 }
 

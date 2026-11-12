@@ -45,6 +45,9 @@ public sealed class ImageReplacementCache
 
     public async Task SyncAsync()
     {
+        if (string.IsNullOrWhiteSpace(_cdn))
+            return;
+
         string stagingRoot = null;
 
         try

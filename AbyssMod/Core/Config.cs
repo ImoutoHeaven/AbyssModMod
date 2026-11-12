@@ -334,7 +334,7 @@ namespace AbyssMod
                 "Translation",
                 "CDN",
                 UpstreamTranslationPolicy.Cdn,
-                "上游翻译仓库 CDN"
+                "远程翻译仓库 CDN；留空则仅使用本地缓存与机翻"
             );
             TranslationLanguage = Plugin.ConfigFile.Bind(
                 "Translation",
@@ -465,6 +465,8 @@ namespace AbyssMod
 
                 if (c == TranslationCDN || c == TranslationLanguage)
                     EnforceUpstreamTranslationPolicy();
+                if (c == MTEnabled && MTEnabled.Value)
+                    Services.MachineTranslator.WakeQueue();
             };
         }
     }

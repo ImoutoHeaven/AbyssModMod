@@ -32,6 +32,8 @@
     <Compile Include="..\AbyssMod\Services\ImageReplacementCacheLayout.cs" Link="ImageReplacementCacheLayout.cs" />
     <Compile Include="..\AbyssMod\Services\UiTranslatedValueCache.cs" Link="UiTranslatedValueCache.cs" />
     <Compile Include="..\AbyssMod\Services\TextCollectionStore.cs" Link="TextCollectionStore.cs" />
+    <Compile Include="..\AbyssMod\Services\SafeToast.cs" Link="SafeToast.cs" />
+    <Compile Include="..\AbyssMod\Services\TranslationCache.cs" Link="TranslationCache.cs" />
     <Compile Include="..\AbyssMod\Services\NovelTranslationLoadPolicy.cs" Link="NovelTranslationLoadPolicy.cs" />
     <Compile Include="..\AbyssMod\Services\NovelScenarioCandidateCollector.cs" Link="NovelScenarioCandidateCollector.cs" />
     <Compile Include="..\AbyssMod\Services\StaticBundleProtocol.cs" Link="StaticBundleProtocol.cs" />

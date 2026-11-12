@@ -53,6 +53,8 @@ public static class MachineTranslator
     private static readonly SemaphoreSlim _queueSignal = new(0);
     private static readonly RequestStartRateLimiter _requestRateLimiter = new();
     private static readonly RequestInFlightGate _inFlightGate = new();
+    private static readonly ScriptAttemptCoordinator _scriptCoordinator = new(_inFlightGate, _pending);
+    private static readonly TimeSpan ScriptUrgentPreemptGracePeriod = TimeSpan.FromSeconds(3);
     private static readonly object _pendingFileLock = new();
     private static readonly MachineTranslationLogCounters _logCounters = new();
 
@@ -126,6 +128,15 @@ public static class MachineTranslator
         );
     }
 
+    public static void WakeQueue()
+    {
+        if (!_initialized)
+            return;
+
+        if (EnqueuePeriodicPending() == 0 && _pending.HasQueuedWork)
+            _queueSignal.Release();
+    }
+
     // ──────────────────────────────────────────────────
     // 公开接口
     // ──────────────────────────────────────────────────
@@ -155,10 +166,13 @@ public static class MachineTranslator
         if (!Config.MTEnabled.Value)
             return text;
 
+        var priority = category == TextClassifier.Dialogue || category == TranslationPaths.Titles
+            ? TranslationPriority.Urgent
+            : TranslationPriority.Foreground;
         if (_pending.Enqueue(
                 template,
                 category,
-                foreground: true,
+                priority,
                 isCompleted: () => _cache.ContainsKey(template)
             ))
         {
@@ -363,7 +377,7 @@ public static class MachineTranslator
             retryPriority = candidateList.Any(source =>
             {
                 var (template, _) = MachineTranslationTemplate.Normalize(source);
-                return _pending.ContainsPending(template);
+                return _pending.IsPeriodicOnly(template);
             });
             if (retryPriority)
                 MarkNovelScriptRetry(sceneId);
@@ -410,14 +424,15 @@ public static class MachineTranslator
         if (reclaimedPending > 0)
             SavePending();
 
-        NovelScriptTranslationBatch batch;
+        var reservationScope = new TranslationReservationScope(_pending, reservedTemplates);
+        IReadOnlyList<NovelScriptBatchPlan> plans;
         try
         {
-            batch = new NovelScriptTranslationBatch(sceneId, scene, targets);
+            plans = NovelScriptTranslationBatch.CreateBatches(sceneId, scene, targets);
         }
         catch (Exception e)
         {
-            ReleaseNovelScriptReservations(reservedTemplates);
+            reservationScope.Dispose();
             MarkNovelScriptRetry(sceneId);
             int sentenceQueued = PreloadNovelCandidates(candidateList);
             Logger.Warn(
@@ -427,17 +442,19 @@ public static class MachineTranslator
             return sentenceQueued;
         }
 
+        int totalTargets = plans.Sum(plan => plan.Batch.TargetCount);
+        int totalPromptChars = plans.Sum(plan => plan.Batch.Prompt.Length);
         Logger.Info(
             $"[NovelScriptMT] prepared scene={sceneId} rows={scene.Rows.Count} "
-                + $"candidates={candidateList.Count} targets={batch.TargetCount} "
+                + $"candidates={candidateList.Count} targets={totalTargets} batches={plans.Count} "
                 + $"cached={cached} pending={pending} reclaimedPending={reclaimedPending} "
                 + $"cachedOverrides={cachedOverrides} retryPriority={retryPriority} "
                 + $"reservedElsewhere={reservedElsewhere} "
-                + $"normalizedDuplicates={normalizedDuplicates} promptChars={batch.Prompt.Length}"
+                + $"normalizedDuplicates={normalizedDuplicates} promptChars={totalPromptChars}"
         );
-        if (batch.TargetCount == 0)
+        if (totalTargets == 0)
         {
-            ReleaseNovelScriptReservations(reservedTemplates);
+            reservationScope.Dispose();
             Logger.Info(
                 $"[NovelScriptMT] no-request scene={sceneId} reason=no-new-targets "
                     + $"cached={cached} pending={pending} reclaimedPending={reclaimedPending} "
@@ -447,20 +464,19 @@ public static class MachineTranslator
             return 0;
         }
 
-        _ = Task.Run(() => TranslateNovelScriptAsync(
+        _ = Task.Run(() => TranslateNovelScriptSceneAsync(
             sceneId,
-            batch,
-            candidateList,
-            reservedTemplates,
+            plans,
+            reservationScope,
             retryPriority,
             retryPriority && pending == 0 && reservedElsewhere == 0
         ));
         Logger.Info(
-            $"[NovelScriptMT] scheduled scene={sceneId} targets={batch.TargetCount} "
-                + $"promptChars={batch.Prompt.Length} "
+            $"[NovelScriptMT] scheduled scene={sceneId} targets={totalTargets} "
+                + $"batches={plans.Count} promptChars={totalPromptChars} "
                 + $"maxAttempts={NovelScriptTranslationProtocol.GetMaximumAttempts(Config.MTRetryCount.Value)}"
         );
-        return batch.TargetCount;
+        return totalTargets;
     }
 
     public static int PreloadNovelCandidates(IEnumerable<string> candidates)
@@ -482,7 +498,7 @@ public static class MachineTranslator
             if (_pending.Enqueue(
                     template,
                     TextClassifier.Dialogue,
-                    foreground: false,
+                    TranslationPriority.Novel,
                     isCompleted: () => _cache.ContainsKey(template)
                 ))
                 queued++;
@@ -497,16 +513,79 @@ public static class MachineTranslator
         return queued;
     }
 
-    private static async Task TranslateNovelScriptAsync(
+    private static async Task TranslateNovelScriptSceneAsync(
         string sceneId,
-        NovelScriptTranslationBatch batch,
-        IReadOnlyList<string> fallbackCandidates,
-        IReadOnlyCollection<string> reservedTemplates,
+        IReadOnlyList<NovelScriptBatchPlan> plans,
+        TranslationReservationScope reservationScope,
         bool retryPriority,
         bool clearRetryMarkerOnSuccess
     )
     {
-        bool requestSlotAcquired = false;
+        bool allSucceeded = true;
+        using (reservationScope)
+        {
+            for (int index = 0; index < plans.Count; index++)
+            {
+                if (!_initialized || !Config.MTEnabled.Value)
+                {
+                    allSucceeded = false;
+                    break;
+                }
+
+                var (succeeded, fallbackReason) = await TranslateNovelScriptChunkAsync(
+                    sceneId,
+                    index + 1,
+                    plans.Count,
+                    plans[index],
+                    reservationScope
+                );
+                if (!succeeded)
+                {
+                    allSucceeded = false;
+                    if (_initialized
+                        && Config.MTEnabled.Value
+                        && (fallbackReason is "request-exception" or "empty-response" or "preempted-by-urgent")
+                        && index + 1 < plans.Count)
+                    {
+                        for (int rest = index + 1; rest < plans.Count; rest++)
+                        {
+                            reservationScope.Release(plans[rest].ReservedTemplates);
+                            int restQueued = PreloadNovelCandidates(plans[rest].FallbackCandidates);
+                            Logger.Info(
+                                $"[NovelScriptMT] sentence-fallback scene={sceneId} "
+                                    + $"chunk={rest + 1}/{plans.Count} reason=upstream-chunk-{fallbackReason} "
+                                    + $"candidates={plans[rest].FallbackCandidates.Count} queued={restQueued}"
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if (allSucceeded && clearRetryMarkerOnSuccess)
+            {
+                CompleteNovelScriptRetry(sceneId);
+                Logger.Info($"[NovelScriptMT] retry-marker-cleared scene={sceneId}");
+            }
+            else if (allSucceeded && retryPriority && !clearRetryMarkerOnSuccess)
+            {
+                Logger.Info(
+                    $"[NovelScriptMT] script-retry retained scene={sceneId} "
+                        + "reason=incomplete-target-coverage"
+                );
+            }
+        }
+    }
+
+    private static async Task<(bool Succeeded, string FallbackReason)> TranslateNovelScriptChunkAsync(
+        string sceneId,
+        int chunkIndex,
+        int chunkCount,
+        NovelScriptBatchPlan plan,
+        TranslationReservationScope reservationScope
+    )
+    {
+        var batch = plan.Batch;
         bool succeeded = false;
         string fallbackReason = "request-failed";
         int attempts = 0;
@@ -515,153 +594,125 @@ public static class MachineTranslator
         );
         try
         {
-            while (_initialized && Config.MTEnabled.Value)
-            {
-                if (_inFlightGate.TryAcquire(Math.Max(1, Config.MTRequestMaxInFlight.Value)))
+            var result = await _scriptCoordinator.ExecuteBatchWithRetriesAsync(
+                batch,
+                maximumAttempts,
+                static () => Config.MTRequestMaxInFlight.Value,
+                ScriptUrgentPreemptGracePeriod,
+                static () => _initialized && Config.MTEnabled.Value,
+                sendPromptAsync: async (attempt, requestPrompt, ct) =>
                 {
-                    requestSlotAcquired = true;
-                    break;
-                }
-                await Task.Delay(10);
-            }
-
-            if (!requestSlotAcquired || !_initialized || !Config.MTEnabled.Value)
-            {
-                Logger.Info(
-                    $"[NovelScriptMT] cancelled scene={sceneId} stage=request-slot "
-                        + $"initialized={_initialized} enabled={Config.MTEnabled.Value}"
-                );
-                return;
-            }
-
-            for (int attempt = 1;
-                 attempt <= maximumAttempts && _initialized && Config.MTEnabled.Value;
-                 attempt++)
-            {
-                attempts = attempt;
-                var delay = _requestRateLimiter.ReserveDelay(
-                    DateTime.UtcNow,
-                    Math.Max(1, Config.MTRequestPerSecond.Value)
-                );
-                if (delay > TimeSpan.Zero)
-                    await Task.Delay(delay);
-                if (!_initialized || !Config.MTEnabled.Value)
-                    break;
-
-                try
-                {
-                    string requestPrompt = NovelScriptTranslationProtocol.BuildRetryPrompt(
-                        batch.Prompt,
-                        attempt == 1 ? null : fallbackReason
+                    var delay = _requestRateLimiter.ReserveDelay(
+                        DateTime.UtcNow,
+                        Math.Max(1, Config.MTRequestPerSecond.Value)
                     );
+                    if (delay > TimeSpan.Zero)
+                        await Task.Delay(delay, ct);
+                    if (!_initialized || !Config.MTEnabled.Value)
+                        return null;
+
                     Logger.Info(
                         $"[NovelScriptMT] request-start scene={sceneId} "
-                            + $"attempt={attempt}/{maximumAttempts} targets={batch.TargetCount} "
-                            + $"promptChars={requestPrompt.Length} engine={Config.MTEngine.Value}"
+                            + $"chunk={chunkIndex}/{chunkCount} attempt={attempt}/{maximumAttempts} "
+                            + $"targets={batch.TargetCount} promptChars={requestPrompt.Length} "
+                            + $"engine={Config.MTEngine.Value}"
                     );
                     string response = await TranslateNovelScriptRequest(
                         requestPrompt,
-                        batch.TargetCount
+                        batch.TargetCount,
+                        ct
                     );
                     Logger.Info(
-                        $"[NovelScriptMT] response scene={sceneId} "
+                        $"[NovelScriptMT] response scene={sceneId} chunk={chunkIndex}/{chunkCount} "
                             + $"attempt={attempt}/{maximumAttempts} chars={response?.Length ?? 0}"
                     );
-                    if (!batch.TryParseResponse(
-                            response,
-                            out var translations,
-                            out string rejectionReason
-                        ))
+                    return response;
+                },
+                tryCommitTranslations: (attempt, translations) =>
+                {
+                    if (!WriteToCategoryFile(TextClassifier.Dialogue, translations))
                     {
-                        fallbackReason = rejectionReason;
-                        Logger.Warn(
-                            $"[NovelScriptMT] response-rejected scene={sceneId} "
-                                + $"attempt={attempt}/{maximumAttempts} targets={batch.TargetCount} "
-                                + $"reason={rejectionReason}"
-                        );
-                    }
-                    else if (!WriteToCategoryFile(TextClassifier.Dialogue, translations))
-                    {
-                        fallbackReason = "persist-failed";
                         Logger.Warn(
                             $"[NovelScriptMT] persist-failed scene={sceneId} "
-                                + $"attempt={attempt}/{maximumAttempts} "
+                                + $"chunk={chunkIndex}/{chunkCount} attempt={attempt}/{maximumAttempts} "
                                 + $"translations={translations.Count}"
                         );
+                        return false;
                     }
-                    else
+
+                    foreach (var pair in translations)
                     {
-                        foreach (var pair in translations)
-                        {
-                            _cache[pair.Key] = pair.Value;
-                            _logCounters.RecordTranslated();
-                        }
-                        succeeded = true;
-                        if (clearRetryMarkerOnSuccess)
-                            CompleteNovelScriptRetry(sceneId);
-                        Logger.Info(
-                            $"[NovelScriptMT] completed scene={sceneId} "
-                                + $"attempt={attempt}/{maximumAttempts} "
-                                + $"translated={translations.Count} persisted=true "
-                                + $"retryMarkerCleared={clearRetryMarkerOnSuccess}"
-                        );
-                        if (retryPriority && !clearRetryMarkerOnSuccess)
-                            Logger.Info(
-                                $"[NovelScriptMT] script-retry retained scene={sceneId} "
-                                    + "reason=incomplete-target-coverage"
-                            );
-                        break;
+                        _cache[pair.Key] = pair.Value;
+                        _pending.CompleteCached(pair.Key);
+                        _logCounters.RecordTranslated();
                     }
-                }
-                catch (Exception e)
+                    SavePending();
+                    Logger.Info(
+                        $"[NovelScriptMT] completed scene={sceneId} "
+                            + $"chunk={chunkIndex}/{chunkCount} attempt={attempt}/{maximumAttempts} "
+                            + $"translated={translations.Count} persisted=true"
+                    );
+                    return true;
+                },
+                onRetryScheduled: (attempt, preempted, reason) =>
                 {
-                    fallbackReason = "request-exception";
+                    int retryDelayMs = preempted ? 250 : attempt * 1000;
+                    Logger.Info(
+                        $"[NovelScriptMT] retry scene={sceneId} chunk={chunkIndex}/{chunkCount} "
+                            + $"nextAttempt={attempt + 1}/{maximumAttempts} "
+                            + $"reason={reason} delayMs={retryDelayMs}"
+                    );
+                    return retryDelayMs;
+                },
+                onRejected: (attempt, rejectionReason) =>
+                    Logger.Warn(
+                        $"[NovelScriptMT] response-rejected scene={sceneId} "
+                            + $"chunk={chunkIndex}/{chunkCount} attempt={attempt}/{maximumAttempts} "
+                            + $"targets={batch.TargetCount} reason={rejectionReason}"
+                    ),
+                onRequestException: (attempt, ex) =>
                     Logger.Warn(
                         $"[NovelScriptMT] request-failed scene={sceneId} "
-                            + $"attempt={attempt}/{maximumAttempts} error={e.Message}"
-                    );
-                }
-
-                if (!succeeded && attempt < maximumAttempts)
-                {
-                    int retryDelayMs = attempt * 1000;
+                            + $"chunk={chunkIndex}/{chunkCount} attempt={attempt}/{maximumAttempts} "
+                            + $"error={ex.Message}"
+                    ),
+                onPreempted: attempt =>
                     Logger.Info(
-                        $"[NovelScriptMT] retry scene={sceneId} "
-                            + $"nextAttempt={attempt + 1}/{maximumAttempts} "
-                            + $"reason={fallbackReason} delayMs={retryDelayMs}"
-                    );
-                    await Task.Delay(retryDelayMs);
-                }
+                        $"[NovelScriptMT] preempted-for-urgent scene={sceneId} "
+                            + $"chunk={chunkIndex}/{chunkCount} attempt={attempt}/{maximumAttempts}"
+                    )
+            );
+
+            succeeded = result.Succeeded;
+            fallbackReason = result.FallbackReason;
+            attempts = result.Attempts;
+            if (fallbackReason == "cancelled")
+            {
+                Logger.Info(
+                    $"[NovelScriptMT] cancelled scene={sceneId} chunk={chunkIndex}/{chunkCount} "
+                        + $"stage=request-slot initialized={_initialized} enabled={Config.MTEnabled.Value}"
+                );
+                return (false, "cancelled");
             }
-        }
-        catch (Exception e)
-        {
-            fallbackReason = "request-exception";
-            Logger.Warn($"[NovelScriptMT] request-failed scene={sceneId} error={e.Message}");
         }
         finally
         {
-            if (requestSlotAcquired)
-                _inFlightGate.Release();
-            ReleaseNovelScriptReservations(reservedTemplates);
+            reservationScope.Release(plan.ReservedTemplates);
         }
 
         if (!succeeded && _initialized && Config.MTEnabled.Value)
         {
             MarkNovelScriptRetry(sceneId);
-            int queued = PreloadNovelCandidates(fallbackCandidates);
+            int queued = PreloadNovelCandidates(plan.FallbackCandidates);
             Logger.Info(
                 $"[NovelScriptMT] sentence-fallback scene={sceneId} "
-                    + $"reason={fallbackReason} attempts={attempts}/{maximumAttempts} "
-                    + $"candidates={fallbackCandidates.Count} queued={queued}"
+                    + $"chunk={chunkIndex}/{chunkCount} reason={fallbackReason} "
+                    + $"attempts={attempts}/{maximumAttempts} "
+                    + $"candidates={plan.FallbackCandidates.Count} queued={queued}"
             );
         }
-    }
 
-    private static void ReleaseNovelScriptReservations(IEnumerable<string> templates)
-    {
-        foreach (string template in templates)
-            _pending.ReleaseReservation(template);
+        return (succeeded, fallbackReason);
     }
 
     /// <summary>立即保存缓存与待翻队列（退出时调用）。</summary>
@@ -707,6 +758,12 @@ public static class MachineTranslator
     {
         while (_initialized && Config.MTEnabled.Value && _pending.HasQueuedWork)
         {
+            if (_scriptCoordinator.ShouldDeferNonUrgentDispatch)
+            {
+                await Task.Delay(25);
+                continue;
+            }
+
             while (_initialized
                    && !_inFlightGate.TryAcquire(Math.Max(1, Config.MTRequestMaxInFlight.Value)))
                 await Task.Delay(10);
@@ -715,6 +772,31 @@ public static class MachineTranslator
             {
                 _inFlightGate.Release();
                 return;
+            }
+
+            if (_scriptCoordinator.ShouldDeferNonUrgentDispatch)
+            {
+                _inFlightGate.Release();
+                await Task.Delay(25);
+                continue;
+            }
+
+            if (!_pending.TryDequeue(out var job))
+            {
+                _inFlightGate.Release();
+                continue;
+            }
+
+            bool contextual = !string.IsNullOrEmpty(job.ContextPath);
+            bool alreadyCached = contextual
+                ? _uiCache.TryGet(job.ContextPath, job.Template, out _)
+                : _cache.ContainsKey(job.Template);
+            if (alreadyCached)
+            {
+                _pending.CompleteSuccess(job);
+                _inFlightGate.Release();
+                SavePending();
+                continue;
             }
 
             var delay = _requestRateLimiter.ReserveDelay(
@@ -726,15 +808,11 @@ public static class MachineTranslator
 
             if (!_initialized || !Config.MTEnabled.Value)
             {
+                _pending.Release(job);
                 _inFlightGate.Release();
                 return;
             }
 
-            if (!_pending.TryDequeue(out var job))
-            {
-                _inFlightGate.Release();
-                continue;
-            }
             _ = TranslateQueuedAsync(job);
         }
     }
@@ -762,7 +840,7 @@ public static class MachineTranslator
                     _uiCache.Set(job.ContextPath, job.Template, translated);
                     SaveContextualUiCache();
                 }
-                else
+                else if (!_cache.ContainsKey(job.Template))
                 {
                     if (!WriteToCategoryFile(job.Category, job.Template, translated))
                     {
@@ -1330,7 +1408,11 @@ public static class MachineTranslator
     /// 需要在 AbyssMod.cfg 设置 Engine=claude、ApiKey=sk-ant-...
     /// 默认 Endpoint 为 https://api.anthropic.com/v1/messages，可自行修改为代理地址。
     /// </summary>
-    private static async Task<string> TranslateNovelScriptRequest(string prompt, int targetCount)
+    private static async Task<string> TranslateNovelScriptRequest(
+        string prompt,
+        int targetCount,
+        CancellationToken cancellationToken = default
+    )
     {
         string engine = (Config.MTEngine.Value ?? "openai").Trim().ToLowerInvariant();
         int maxTokens = Math.Min(8192, Math.Max(1024, targetCount * 192));
@@ -1342,7 +1424,8 @@ public static class MachineTranslator
                 systemPrompt: NovelScriptSystemPrompt,
                 includeFewShot: false,
                 maxTokens: maxTokens,
-                httpClient: _scriptHttp
+                httpClient: _scriptHttp,
+                cancellationToken: cancellationToken
             ),
             "sugoi" or "libre" => null,
             _ => await TranslateOpenAI(
@@ -1350,7 +1433,8 @@ public static class MachineTranslator
                 contextPath: null,
                 systemPrompt: NovelScriptSystemPrompt,
                 includeFewShot: false,
-                httpClient: _scriptHttp
+                httpClient: _scriptHttp,
+                cancellationToken: cancellationToken
             ),
         };
     }
@@ -1361,7 +1445,8 @@ public static class MachineTranslator
         string systemPrompt = null,
         bool includeFewShot = true,
         int maxTokens = 512,
-        HttpClient httpClient = null
+        HttpClient httpClient = null,
+        CancellationToken cancellationToken = default
     )
     {
         var apiKey  = Config.MTApiKey?.Value ?? "";
@@ -1396,15 +1481,16 @@ public static class MachineTranslator
         req.Headers.Add("x-api-key", apiKey);
         req.Headers.Add("anthropic-version", "2023-06-01");
 
-        using var resp = await (httpClient ?? _http).SendAsync(req);
-        if (!resp.IsSuccessStatusCode)
+        var (statusCode, isSuccess, json) = await MachineTranslationHttp.SendAndReadBodyAsync(
+            httpClient ?? _http,
+            req,
+            cancellationToken
+        );
+        if (!isSuccess)
         {
-            var err = await resp.Content.ReadAsStringAsync();
-            Logger.Warn($"Claude API {(int)resp.StatusCode}: {err[..Math.Min(200, err.Length)]}");
+            Logger.Warn($"Claude API {statusCode}: {json[..Math.Min(200, json.Length)]}");
             return null;
         }
-
-        var json = await resp.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(json);
         // Claude 响应格式：{"content": [{"type": "text", "text": "..."}], ...}
         var content = doc.RootElement
@@ -1420,7 +1506,8 @@ public static class MachineTranslator
         string systemPrompt = null,
         bool includeFewShot = true,
         HttpClient httpClient = null,
-        bool stream = true
+        bool stream = true,
+        CancellationToken cancellationToken = default
     )
     {
         var messages = new List<object>
@@ -1436,25 +1523,24 @@ public static class MachineTranslator
         });
 
         var body = new { model = Config.MTModel.Value, temperature = 0, stream, messages };
-        using var resp = await PostJson(
+        var json = await PostJson(
             Config.MTEndpoint.Value,
             body,
             apiKey: Config.MTApiKey?.Value,
-            httpClient: httpClient
+            httpClient: httpClient,
+            cancellationToken: cancellationToken
         );
-        if (resp == null)
+        if (json == null)
             return null;
-        var json = await resp.Content.ReadAsStringAsync();
         return Clean(OpenAiResponse.Read(json));
     }
 
     private static async Task<string> TranslateLibre(string text)
     {
         var body = new { q = text, source = "ja", target = "zh", format = "text" };
-        using var resp = await PostJson(Config.MTEndpoint.Value, body);
-        if (resp == null)
+        var json = await PostJson(Config.MTEndpoint.Value, body);
+        if (json == null)
             return null;
-        var json = await resp.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(json);
         return Clean(doc.RootElement.GetProperty("translatedText").GetString());
     }
@@ -1467,10 +1553,10 @@ public static class MachineTranslator
     private static async Task<string> TranslateSugoi(string text)
     {
         var body = new { content = text, message = "translate sentences" };
-        using var resp = await PostJson(Config.MTEndpoint.Value, body);
-        if (resp == null)
+        var raw = await PostJson(Config.MTEndpoint.Value, body);
+        if (raw == null)
             return null;
-        var json = (await resp.Content.ReadAsStringAsync()).Trim();
+        var json = raw.Trim();
         try
         {
             using var doc = JsonDocument.Parse(json);
@@ -1483,11 +1569,12 @@ public static class MachineTranslator
         return Clean(json);
     }
 
-    private static async Task<HttpResponseMessage> PostJson(
+    private static async Task<string> PostJson(
         string url,
         object body,
         string apiKey = null,
-        HttpClient httpClient = null
+        HttpClient httpClient = null,
+        CancellationToken cancellationToken = default
     )
     {
         var payload = JsonSerializer.Serialize(body);
@@ -1496,14 +1583,17 @@ public static class MachineTranslator
         if (!string.IsNullOrEmpty(apiKey))
             req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
 
-        var resp = await (httpClient ?? _http).SendAsync(req);
-        if (!resp.IsSuccessStatusCode)
+        var (statusCode, isSuccess, responseBody) = await MachineTranslationHttp.SendAndReadBodyAsync(
+            httpClient ?? _http,
+            req,
+            cancellationToken
+        );
+        if (!isSuccess)
         {
-            Logger.Warn($"MT endpoint returned {(int)resp.StatusCode}");
-            resp.Dispose();
+            Logger.Warn($"MT endpoint returned {statusCode}");
             return null;
         }
-        return resp;
+        return responseBody;
     }
 
     private static string Clean(string s)

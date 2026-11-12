@@ -11,7 +11,6 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using Utility.Toast;
 
 namespace AbyssMod.Services
 {
@@ -34,10 +33,15 @@ namespace AbyssMod.Services
     /// </summary>
     public class TranslationCache
     {
+        private static readonly TimeSpan DefaultRemoteUnavailableCooldown = TimeSpan.FromMinutes(5);
+        private static readonly TimeSpan DefaultManifestProbeTimeout = TimeSpan.FromSeconds(3);
+
         private readonly string _cdn;
         private readonly string _cacheDir;
         private readonly string _language;
         private readonly HttpClient _client;
+        private readonly RemoteTranslationAvailabilityPolicy _availability;
+        private readonly TimeSpan _manifestProbeTimeout;
         private Manifest _manifest;
 
         /// <summary>防止同一资源并发加载的锁集合。</summary>
@@ -66,11 +70,30 @@ namespace AbyssMod.Services
         /// <param name="language">目标语言代码。</param>
         /// <param name="client">HTTP 客户端实例。</param>
         public TranslationCache(string cdn, string cacheDir, string language, HttpClient client)
+            : this(
+                cdn,
+                cacheDir,
+                language,
+                client,
+                DefaultRemoteUnavailableCooldown,
+                DefaultManifestProbeTimeout
+            ) { }
+
+        internal TranslationCache(
+            string cdn,
+            string cacheDir,
+            string language,
+            HttpClient client,
+            TimeSpan unavailableCooldown,
+            TimeSpan manifestProbeTimeout
+        )
         {
-            _cdn = cdn.TrimEnd('/');
+            _cdn = (cdn ?? string.Empty).Trim().TrimEnd('/');
             _cacheDir = cacheDir;
             _language = language;
             _client = client;
+            _availability = new RemoteTranslationAvailabilityPolicy(_cdn, unavailableCooldown);
+            _manifestProbeTimeout = manifestProbeTimeout;
 
             // 新结构按类型分目录，具体子目录在写文件时按需创建
             Directory.CreateDirectory(_cacheDir);
@@ -82,33 +105,78 @@ namespace AbyssMod.Services
         /// <summary>本地缓存根目录（translations/）。</summary>
         public string CacheDir => _cacheDir;
 
+        public bool IsRemoteConfigured => _availability.IsConfigured;
+
+        public bool IsRemoteAvailable => _availability.IsAvailable(DateTimeOffset.UtcNow);
+
+        public bool HasLocalCache(string type, string id = null) =>
+            File.Exists(TranslationPaths.BuildCachePath(_cacheDir, type, _language, id));
+
+        public Dictionary<string, string> TryLoadLocalOnly(string type, string id = null)
+        {
+            string cachePath = TranslationPaths.BuildCachePath(_cacheDir, type, _language, id);
+            return File.Exists(cachePath) ? LoadFromFile(cachePath) : null;
+        }
+
+        public bool IsLocalCacheCurrent(string type, string id = null)
+        {
+            string cachePath = TranslationPaths.BuildCachePath(_cacheDir, type, _language, id);
+            if (!File.Exists(cachePath))
+                return false;
+            if (!IsRemoteAvailable)
+                return true;
+
+            string expectedHash = GetManifestHash(type, id);
+            if (_manifest != null && expectedHash == null)
+                return true;
+            if (expectedHash == null)
+                return false;
+
+            try
+            {
+                return HashFile(cachePath) == expectedHash;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         /// <summary>
         /// 获取并缓存远程翻译清单。
-        /// 失败时回退到本地已缓存的清单。
+        /// 失败时回退到本地已缓存的清单，并在冷却窗口内停止重复请求失效远程源。
         /// </summary>
         public async Task FetchManifestAsync()
         {
-            if (string.IsNullOrWhiteSpace(_cdn))
-            {
-                TryLoadLocalManifest(
-                    TranslationPaths.BuildCachePath(_cacheDir, TranslationPaths.Manifest, _language)
-                );
-                return;
-            }
-
-            var url = TranslationPaths.BuildRemoteUrl(_cdn, TranslationPaths.Manifest, _language);
             var path = TranslationPaths.BuildCachePath(
                 _cacheDir,
                 TranslationPaths.Manifest,
                 _language
             );
 
+            if (!IsRemoteConfigured)
+            {
+                TryLoadLocalManifest(path, remoteConfigured: false, notifyToast: false);
+                return;
+            }
+
+            if (!IsRemoteAvailable)
+            {
+                TryLoadLocalManifest(path, remoteConfigured: true, notifyToast: false);
+                return;
+            }
+
+            var url = TranslationPaths.BuildRemoteUrl(_cdn, TranslationPaths.Manifest, _language);
+
             try
             {
-                var response = await _client.GetAsync(url);
+                using var cts = new CancellationTokenSource(_manifestProbeTimeout);
+                using var response = await _client.GetAsync(url, cts.Token).ConfigureAwait(false);
                 if (response.IsSuccessStatusCode)
                 {
-                    var json = await response.Content.ReadAsStringAsync();
+                    var json = await response.Content
+                        .ReadAsStringAsync(cts.Token)
+                        .ConfigureAwait(false);
                     _manifest = JsonSerializer.Deserialize<Manifest>(json);
                     if (_manifest == null)
                     {
@@ -116,34 +184,45 @@ namespace AbyssMod.Services
                     }
                     else
                     {
+                        _availability.MarkAvailable();
                         EnsureCacheDirectory(path);
-                        await File.WriteAllTextAsync(path, json, Utf8);
+                        await File.WriteAllTextAsync(path, json, Utf8).ConfigureAwait(false);
                         Logger.Info($"Manifest loaded ({_language}). Hash: {_manifest.Hash}");
                         return;
                     }
                 }
-                Logger.Warn($"Manifest fetch returned {response.StatusCode}");
+                else
+                {
+                    Logger.Warn($"Manifest fetch returned {response.StatusCode}");
+                }
             }
             catch (Exception e)
             {
                 Logger.Error($"Failed to fetch manifest: {e.Message}");
             }
 
-            // 回退：尝试加载本地缓存的清单
-            TryLoadLocalManifest(path);
+            bool newlyUnavailable = _availability.MarkUnavailable(DateTimeOffset.UtcNow);
+            TryLoadLocalManifest(path, remoteConfigured: true, notifyToast: newlyUnavailable);
         }
 
         /// <summary>
         /// 尝试从磁盘加载之前缓存的清单文件。
         /// </summary>
-        private void TryLoadLocalManifest(string path)
+        private void TryLoadLocalManifest(string path, bool remoteConfigured, bool notifyToast)
         {
             if (!File.Exists(path))
             {
+                if (!remoteConfigured)
+                {
+                    Logger.Info("CDN disabled and no local manifest cache; using local/MT fallback.");
+                    return;
+                }
+
                 Logger.Warn(
-                    "No local manifest cache available, will fetch without hash verification."
+                    "No local manifest cache available; remote source unavailable, falling back to local/MT."
                 );
-                Toast.Warn("翻译服务", "翻译清单不可用，将直接请求翻译");
+                if (notifyToast)
+                    SafeToast.Warn("翻译服务", "远程翻译源不可用，已切换本地/机翻模式");
                 return;
             }
 
@@ -156,7 +235,8 @@ namespace AbyssMod.Services
                     Logger.Info(
                         $"Loaded cached manifest from local ({_language}). Hash: {_manifest.Hash}"
                     );
-                    Toast.Warn("翻译服务", "无法连接远程，使用本地翻译清单");
+                    if (notifyToast)
+                        SafeToast.Warn("翻译服务", "无法连接远程，使用本地翻译清单");
                 }
                 else
                 {
@@ -200,31 +280,34 @@ namespace AbyssMod.Services
             }
 
             string cachePath = TranslationPaths.BuildCachePath(_cacheDir, type, _language, id);
-
-            string remoteUrl    = TranslationPaths.BuildRemoteUrl(_cdn, type, _language, id);
             string expectedHash = GetManifestHash(type, id);
 
             if (_manifest != null && expectedHash == null)
             {
+                if (File.Exists(cachePath))
+                    return LoadFromFile(cachePath) ?? new Dictionary<string, string>();
                 Logger.Info($"Manifest has no entry for {cacheKey}, skipped.");
                 return new Dictionary<string, string>();
             }
 
             // 序列化同一资源的并发加载
             var semaphore = _locks.GetOrAdd(cacheKey, _ => new SemaphoreSlim(1, 1));
-            await semaphore.WaitAsync();
+            await semaphore.WaitAsync().ConfigureAwait(false);
             try
             {
-                // CDN 未配置：仅使用本地 cache
-                if (string.IsNullOrWhiteSpace(_cdn))
+                if (!IsRemoteAvailable)
                 {
                     if (File.Exists(cachePath))
                     {
-                        Logger.Info($"CDN disabled, loading local cache: {cacheKey}");
+                        Logger.Info($"Remote unavailable/disabled, loading local cache: {cacheKey}");
                         return LoadFromFile(cachePath);
                     }
-                    Logger.Warn($"CDN disabled and no local cache for {cacheKey}");
-                    return new Dictionary<string, string>();
+                    if (!IsRemoteConfigured)
+                    {
+                        Logger.Info($"CDN disabled and no local cache for {cacheKey}");
+                        return new Dictionary<string, string>();
+                    }
+                    return null;
                 }
 
                 // 如果清单中有预期哈希值，先检查本地缓存
@@ -243,8 +326,9 @@ namespace AbyssMod.Services
                 }
 
                 // 从远程获取
+                string remoteUrl = TranslationPaths.BuildRemoteUrl(_cdn, type, _language, id);
                 Logger.Info($"Fetching from remote: {remoteUrl}");
-                var data = await GetAsync<Dictionary<string, string>>(remoteUrl);
+                var data = await GetAsync<Dictionary<string, string>>(remoteUrl).ConfigureAwait(false);
                 if (data != null)
                 {
                     // ability_descriptions 尚无 manifest 哈希，且社群 repo 常领先 CDN；
@@ -290,23 +374,27 @@ namespace AbyssMod.Services
             string type = TranslationPaths.UiTexts;
             string cacheKey = $"{_language}/{type}";
             string cachePath = TranslationPaths.BuildCachePath(_cacheDir, type, _language);
-            string remoteUrl = TranslationPaths.BuildRemoteUrl(_cdn, type, _language);
             string expectedHash = GetManifestHash(type, null);
 
             if (_manifest != null && expectedHash == null)
             {
+                if (File.Exists(cachePath))
+                    return LoadUiTextsFromFile(cachePath)
+                        ?? new Dictionary<string, Dictionary<string, string>>();
                 Logger.Info($"Manifest has no entry for {cacheKey}, skipped.");
                 return new Dictionary<string, Dictionary<string, string>>();
             }
 
             var semaphore = _locks.GetOrAdd(cacheKey, _ => new SemaphoreSlim(1, 1));
-            await semaphore.WaitAsync();
+            await semaphore.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (string.IsNullOrWhiteSpace(_cdn))
+                if (!IsRemoteAvailable)
                 {
-                    return File.Exists(cachePath)
-                        ? LoadUiTextsFromFile(cachePath)
+                    if (File.Exists(cachePath))
+                        return LoadUiTextsFromFile(cachePath);
+                    return IsRemoteConfigured
+                        ? null
                         : new Dictionary<string, Dictionary<string, string>>();
                 }
 
@@ -324,10 +412,11 @@ namespace AbyssMod.Services
                     );
                 }
 
+                string remoteUrl = TranslationPaths.BuildRemoteUrl(_cdn, type, _language);
                 Logger.Info($"Fetching from remote: {remoteUrl}");
                 var data = await GetAsync<Dictionary<string, Dictionary<string, string>>>(
                     remoteUrl
-                );
+                ).ConfigureAwait(false);
                 if (data != null)
                 {
                     SaveUiTextsToFile(cachePath, data);
@@ -353,10 +442,27 @@ namespace AbyssMod.Services
                 _language
             );
             string expectedHash = GetManifestHash(TranslationPaths.Static, null);
+            if (_manifest != null && expectedHash == null)
+            {
+                return File.Exists(cachePath)
+                    ? LoadBundleFromFile(cachePath)
+                        ?? new Dictionary<string, Dictionary<string, Dictionary<string, string>>>()
+                    : new Dictionary<string, Dictionary<string, Dictionary<string, string>>>();
+            }
+
             var semaphore = _locks.GetOrAdd(cacheKey, _ => new SemaphoreSlim(1, 1));
-            await semaphore.WaitAsync();
+            await semaphore.WaitAsync().ConfigureAwait(false);
             try
             {
+                if (!IsRemoteAvailable)
+                {
+                    if (File.Exists(cachePath))
+                        return LoadBundleFromFile(cachePath);
+                    return IsRemoteConfigured
+                        ? null
+                        : new Dictionary<string, Dictionary<string, Dictionary<string, string>>>();
+                }
+
                 if (expectedHash != null && File.Exists(cachePath))
                 {
                     string localHash = HashBundleFile(cachePath);
@@ -369,7 +475,7 @@ namespace AbyssMod.Services
 
                 var data = await GetAsync<Dictionary<string, Dictionary<string, Dictionary<string, string>>>>(
                     TranslationPaths.BuildRemoteUrl(_cdn, TranslationPaths.Static, _language)
-                );
+                ).ConfigureAwait(false);
                 if (data != null)
                 {
                     SaveBundleToFile(cachePath, data);
@@ -450,12 +556,15 @@ namespace AbyssMod.Services
         {
             try
             {
-                var response = await _client.GetAsync(url);
+                using var response = await _client.GetAsync(url).ConfigureAwait(false);
                 if (response.IsSuccessStatusCode)
-                    return await response.Content.ReadFromJsonAsync<T>();
+                    return await response.Content.ReadFromJsonAsync<T>().ConfigureAwait(false);
+                if ((int)response.StatusCode >= 500)
+                    _availability.MarkUnavailable(DateTimeOffset.UtcNow);
             }
             catch (Exception e)
             {
+                _availability.MarkUnavailable(DateTimeOffset.UtcNow);
                 Logger.Error($"HTTP GET error for {url}: {e.Message}");
             }
             return null;

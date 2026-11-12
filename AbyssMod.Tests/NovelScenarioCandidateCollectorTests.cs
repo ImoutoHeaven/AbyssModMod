@@ -279,4 +279,107 @@ public class NovelScenarioCandidateCollectorTests
         Assert.True(restored.Complete("hmr_11120100031"));
         Assert.False(restored.Contains("hmr_11120100031"));
     }
+
+    [Fact]
+    public void Create_batches_splits_large_scenes_into_bounded_chunks_with_disjoint_reservations()
+    {
+        var rows = new List<IReadOnlyList<string>>();
+        var targets = new List<NovelScriptTranslationTarget>();
+        for (int i = 0; i < 60; i++)
+        {
+            string line = $"台詞その{i}です";
+            var (template, _) = MachineTranslationTemplate.Normalize(line);
+            rows.Add(["wait", "100"]);
+            rows.Add(["message", "キャラ", line, ""]);
+            targets.Add(new NovelScriptTranslationTarget(line, template));
+        }
+
+        NovelScenarioSnapshot scene = NovelScenarioCandidateCollector.Capture(rows, isComplete: true);
+        var distinctSceneRows = new List<IReadOnlyList<string>>();
+        var distinctTargets = new List<NovelScriptTranslationTarget>();
+        for (int i = 0; i < 5; i++)
+        {
+            string line = new string((char)('あ' + i), 3) + "です";
+            distinctSceneRows.Add(["charaload", $"c{i}"]);
+            distinctSceneRows.Add(["message", "A", line]);
+            distinctTargets.Add(new NovelScriptTranslationTarget(line, line));
+        }
+        NovelScenarioSnapshot distinctScene = NovelScenarioCandidateCollector.Capture(
+            distinctSceneRows,
+            isComplete: true
+        );
+
+        var plans = NovelScriptTranslationBatch.CreateBatches(
+            "mas_1001010101",
+            distinctScene,
+            distinctTargets,
+            maxTargetsPerBatch: 2,
+            contextPaddingRows: 1
+        );
+
+        Assert.Equal(3, plans.Count);
+        Assert.Equal(2, plans[0].Batch.TargetCount);
+        Assert.Equal(2, plans[1].Batch.TargetCount);
+        Assert.Equal(1, plans[2].Batch.TargetCount);
+
+        var seenReserved = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var plan in plans)
+        {
+            foreach (string reserved in plan.ReservedTemplates)
+                Assert.True(seenReserved.Add(reserved));
+
+            using JsonDocument doc = JsonDocument.Parse(plan.Batch.Prompt);
+            Assert.True(doc.RootElement.GetProperty("scene").GetArrayLength() < distinctScene.Rows.Count);
+            foreach (JsonElement target in doc.RootElement.GetProperty("targets").EnumerateArray())
+                Assert.NotEmpty(target.GetProperty("occurrences").EnumerateArray());
+        }
+
+        // Duplicate normalized templates ("台詞その{0}です") stay grouped in one batch.
+        var groupedPlans = NovelScriptTranslationBatch.CreateBatches(
+            "mas_1001010101",
+            scene,
+            targets,
+            maxTargetsPerBatch: 2
+        );
+        Assert.Single(groupedPlans);
+        Assert.Equal(1, groupedPlans[0].Batch.TargetCount);
+        Assert.Equal(60, groupedPlans[0].FallbackCandidates.Count);
+    }
+
+    [Fact]
+    public void Filter_candidates_tracks_active_file_segment_for_repeated_dialogue()
+    {
+        NovelScenarioSnapshot scene = NovelScenarioCandidateCollector.Capture(
+            [
+                ["file", "mas_1001010101"],
+                ["message", "A", "専用の一行目", ""],
+                ["message", "A", "な、何よ？", ""],
+                ["sectionbreak", "2"],
+                ["file", "mas_1001010102"],
+                ["message", "A", "な、何よ？", ""],
+                ["message", "A", "二幕目の台詞", ""],
+            ],
+            isComplete: true
+        );
+
+        var sub1Static = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["専用の一行目"] = "第一幕专属台词",
+            ["な、何よ？"] = "干、干嘛呀？",
+        };
+
+        var (unresolved, staticHits, knownHits) = NovelScenarioCandidateCollector.FilterCandidates(
+            "mas_1001010101",
+            scene,
+            (activeId, text) =>
+                activeId == "mas_1001010101"
+                && sub1Static.TryGetValue(text, out string? value)
+                && !string.IsNullOrEmpty(value),
+            static _ => false
+        );
+
+        Assert.Equal(1, staticHits);
+        Assert.Equal(0, knownHits);
+        Assert.Equal(["な、何よ？", "二幕目の台詞"], unresolved);
+    }
 }

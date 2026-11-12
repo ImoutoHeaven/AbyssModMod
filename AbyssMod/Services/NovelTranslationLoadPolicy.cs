@@ -68,3 +68,47 @@ internal sealed class NovelTranslationLoadPolicy
         _retryAfter.TryRemove(novelId, out _);
     }
 }
+
+internal sealed class RemoteTranslationAvailabilityPolicy
+{
+    private readonly bool _configured;
+    private readonly TimeSpan _unavailableCooldown;
+    private readonly object _lock = new();
+    private DateTimeOffset _retryAfter = DateTimeOffset.MinValue;
+
+    public RemoteTranslationAvailabilityPolicy(string? cdn, TimeSpan unavailableCooldown)
+    {
+        _configured = !string.IsNullOrWhiteSpace(cdn);
+        _unavailableCooldown = unavailableCooldown;
+    }
+
+    public bool IsConfigured => _configured;
+
+    public bool IsAvailable(DateTimeOffset now)
+    {
+        if (!_configured)
+            return false;
+
+        lock (_lock)
+            return now >= _retryAfter;
+    }
+
+    public bool MarkUnavailable(DateTimeOffset now)
+    {
+        if (!_configured)
+            return false;
+
+        lock (_lock)
+        {
+            bool wasAvailable = now >= _retryAfter;
+            _retryAfter = now + _unavailableCooldown;
+            return wasAvailable;
+        }
+    }
+
+    public void MarkAvailable()
+    {
+        lock (_lock)
+            _retryAfter = DateTimeOffset.MinValue;
+    }
+}

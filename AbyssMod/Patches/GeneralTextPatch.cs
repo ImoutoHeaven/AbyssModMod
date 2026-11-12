@@ -87,7 +87,7 @@ public static class GeneralTextPatch
 
         try
         {
-            var all = UnityEngine.Object.FindObjectsOfType<TMP_Text>(true);
+            var all = UnityEngine.Object.FindObjectsOfType<TMP_Text>(false);
             foreach (var tmp in all)
             {
                 if (tmp == null)

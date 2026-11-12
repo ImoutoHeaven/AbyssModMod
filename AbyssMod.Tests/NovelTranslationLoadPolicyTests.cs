@@ -72,4 +72,39 @@ public class NovelTranslationLoadPolicyTests
 
         Assert.True(policy.CanRequest("novel-1", now));
     }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData(null)]
+    public void Remote_availability_stays_disabled_when_cdn_is_blank(string? cdn)
+    {
+        var availability = new RemoteTranslationAvailabilityPolicy(cdn, TimeSpan.FromMinutes(5));
+        var now = new DateTimeOffset(2026, 7, 28, 12, 0, 0, TimeSpan.Zero);
+
+        Assert.False(availability.IsConfigured);
+        Assert.False(availability.IsAvailable(now));
+        Assert.False(availability.MarkUnavailable(now));
+    }
+
+    [Fact]
+    public void Remote_availability_opens_circuit_for_cooldown_and_reports_transition_once()
+    {
+        var availability = new RemoteTranslationAvailabilityPolicy(
+            "https://example.com/translations",
+            TimeSpan.FromMinutes(5)
+        );
+        var now = new DateTimeOffset(2026, 7, 28, 12, 0, 0, TimeSpan.Zero);
+
+        Assert.True(availability.IsConfigured);
+        Assert.True(availability.IsAvailable(now));
+        Assert.True(availability.MarkUnavailable(now));
+        Assert.False(availability.IsAvailable(now.AddMinutes(4)));
+        Assert.False(availability.MarkUnavailable(now.AddMinutes(1)));
+        Assert.True(availability.IsAvailable(now.AddMinutes(6)));
+
+        availability.MarkUnavailable(now.AddMinutes(6));
+        availability.MarkAvailable();
+        Assert.True(availability.IsAvailable(now.AddMinutes(6)));
+    }
 }

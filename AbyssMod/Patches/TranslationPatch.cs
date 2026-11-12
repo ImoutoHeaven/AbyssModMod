@@ -117,29 +117,20 @@ public static class TranslationPatch
                 rows.Count == __result.Count
             );
             var candidates = scene.Candidates;
-            var pending = new System.Collections.Generic.List<string>(candidates.Count);
-            int staticHits = 0;
-            int knownHits = 0;
-            TryGetNovel(sceneId, out var staticTranslations);
-            foreach (string candidate in candidates)
-            {
-                if (staticTranslations != null
-                        && staticTranslations.TryGetValue(candidate, out string translated)
-                        && !string.IsNullOrEmpty(translated))
+            var (pending, staticHits, knownHits) = NovelScenarioCandidateCollector.FilterCandidates(
+                sceneId,
+                scene,
+                static (activeId, text) =>
+                    TryGetNovel(activeId, out var staticTranslations)
+                    && staticTranslations != null
+                    && staticTranslations.TryGetValue(text, out string translated)
+                    && !string.IsNullOrEmpty(translated),
+                static text =>
                 {
-                    staticHits++;
-                    continue;
+                    string known = TextTranslator.TranslateKnown(TextClassifier.Dialogue, text);
+                    return !string.Equals(text, known, System.StringComparison.Ordinal);
                 }
-
-                string known = TextTranslator.TranslateKnown(TextClassifier.Dialogue, candidate);
-                if (!string.Equals(candidate, known, System.StringComparison.Ordinal))
-                {
-                    knownHits++;
-                    continue;
-                }
-
-                pending.Add(candidate);
-            }
+            );
 
             Logger.Info(
                 $"[NovelScriptMT] capture scene={sceneId} rows={rows.Count}/{__result.Count} "
@@ -162,50 +153,48 @@ public static class TranslationPatch
     [HarmonyPatch(typeof(NovelScriptInfoUtility), nameof(NovelScriptInfoUtility.GetScriptInfo))]
     public static void SetTitleAndDescription(ValueTuple<string, string> __result)
     {
-        if (TryGetCurrentNovel(out var _))
-        {
-            string title = __result.Item1;
-            if (
-                !string.IsNullOrEmpty(title)
-                && Plugin.Trans.Titles.TryGetValue(title, out string tTitle)
-            )
-                __result.Item1 = tTitle;
+        if (!Config.Translation.Value || Plugin.Trans == null || __result == null)
+            return;
 
-            string description = __result.Item2;
-            if (
-                !string.IsNullOrEmpty(description)
-                && Plugin.Trans.Descriptions.TryGetValue(description, out string tDescription)
-            )
-                __result.Item2 = tDescription;
-        }
+        if (!string.IsNullOrEmpty(__result.Item1))
+            __result.Item1 = ResolveMetadataText(
+                Plugin.Trans.Titles,
+                TranslationPaths.Titles,
+                __result.Item1
+            );
+
+        if (!string.IsNullOrEmpty(__result.Item2))
+            __result.Item2 = ResolveMetadataText(
+                Plugin.Trans.Descriptions,
+                TextClassifier.Dialogue,
+                __result.Item2
+            );
     }
 
     [HarmonyPrefix]
     [HarmonyPatch(typeof(NovelTitle), nameof(NovelTitle.SetTitle))]
     public static void SetTitle(ref string title)
     {
-        if (TryGetCurrentNovel(out var _))
-        {
-            if (
-                !string.IsNullOrEmpty(title)
-                && Plugin.Trans.Titles.TryGetValue(title, out string tTitle)
-            )
-                title = tTitle;
-        }
+        if (!Config.Translation.Value || Plugin.Trans == null || string.IsNullOrEmpty(title))
+            return;
+
+        title = ResolveMetadataText(Plugin.Trans.Titles, TranslationPaths.Titles, title);
     }
 
     [HarmonyPrefix]
     [HarmonyPatch(typeof(NovelViewMessageWindow), nameof(NovelViewMessageWindow.SetName))]
     public static void SetName(ref string name)
     {
-        if (TryGetCurrentNovel(out var _))
+        if (!Config.Translation.Value || Plugin.Trans == null || string.IsNullOrEmpty(name))
+            return;
+
+        if (Plugin.Trans.Names.TryGetValue(name, out string tName) && !string.IsNullOrEmpty(tName))
         {
-            if (
-                !string.IsNullOrEmpty(name)
-                && Plugin.Trans.Names.TryGetValue(name, out string tName)
-            )
-                name = tName;
+            name = tName;
+            return;
         }
+
+        name = TextTranslator.Process(TextClassifier.Name, name);
     }
 
     [HarmonyPrefix]
@@ -277,14 +266,14 @@ public static class TranslationPatch
             );
         }
 
-        message = NovelTextTranslation.ExpandUserPlaceholder(resolved, GetDisplayUserName());
         if (NovelMessageRefreshPolicy.ShouldTrackRefreshCandidate(
                 translationEnabled: Config.Translation.Value,
                 belongsToCurrentMessage: parentWindow != null,
                 source: source,
-                displayed: message)
+                displayed: resolved)
             && TextTranslator.HasKana(source))
             TrackMachineTranslationMessage(parentWindow, __instance, source);
+        message = NovelTextTranslation.ExpandUserPlaceholder(resolved, GetDisplayUserName());
     }
 
     [HarmonyPrefix]
@@ -665,6 +654,25 @@ public static class TranslationPatch
 
         string resolved = ResolveMachineTranslation(source);
         return ExpandUserPlaceholder(resolved, GetDisplayUserName());
+    }
+
+
+
+    private static string ResolveMetadataText(
+        System.Collections.Generic.Dictionary<string, string> primaryTable,
+        string category,
+        string value
+    )
+    {
+        if (primaryTable != null
+            && primaryTable.TryGetValue(value, out string direct)
+            && !string.IsNullOrEmpty(direct))
+            return direct;
+
+        string processed = TextTranslator.Process(category, value);
+        return string.Equals(value, processed, System.StringComparison.Ordinal)
+            ? MachineTranslator.Handle(category, processed)
+            : processed;
     }
 
     private static string ResolveMachineTranslation(string source)

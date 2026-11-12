@@ -169,6 +169,65 @@ public class TranslationLoadingPolicyTests
         Assert.DoesNotContain("PatchManager.NovelId", method);
     }
 
+    [Fact]
+    public void Novel_titles_and_speaker_names_do_not_require_remote_novel_dictionary()
+    {
+        var root = FindRepositoryRoot();
+        var source = File.ReadAllText(
+            Path.Combine(root, "AbyssMod", "Patches", "TranslationPatch.cs")
+        );
+        var start = source.IndexOf(
+            "public static void SetTitleAndDescription",
+            StringComparison.Ordinal
+        );
+        var end = source.IndexOf("public static void SetText", start, StringComparison.Ordinal);
+        var metadataSection = source.Substring(start, end - start);
+
+        Assert.DoesNotContain("TryGetCurrentNovel", metadataSection);
+    }
+
+    [Fact]
+    public void Novel_parse_tracks_refresh_candidate_before_expanding_user_placeholder()
+    {
+        var root = FindRepositoryRoot();
+        var source = File.ReadAllText(
+            Path.Combine(root, "AbyssMod", "Patches", "TranslationPatch.cs")
+        );
+        var start = source.IndexOf("public static void SetText", StringComparison.Ordinal);
+        var end = source.IndexOf(
+            "public static void ShowMachineTranslationImmediately",
+            start,
+            StringComparison.Ordinal
+        );
+        var setText = source.Substring(start, end - start);
+        var trackIndex = setText.IndexOf(
+            "NovelMessageRefreshPolicy.ShouldTrackRefreshCandidate",
+            StringComparison.Ordinal
+        );
+        var expandIndex = setText.IndexOf(
+            "NovelTextTranslation.ExpandUserPlaceholder(resolved",
+            StringComparison.Ordinal
+        );
+
+        Assert.True(trackIndex >= 0 && trackIndex < expandIndex);
+        Assert.Contains("displayed: resolved", setText);
+    }
+
+    [Fact]
+    public void Periodic_ui_refresh_scans_only_active_text_objects()
+    {
+        var root = FindRepositoryRoot();
+        var source = File.ReadAllText(
+            Path.Combine(root, "AbyssMod", "Patches", "GeneralTextPatch.cs")
+        );
+        var start = source.IndexOf("public static void RefreshVisibleText()", StringComparison.Ordinal);
+        var end = source.IndexOf("private static void ApplyTranslation", start, StringComparison.Ordinal);
+        var refresh = source.Substring(start, end - start);
+
+        Assert.Contains("FindObjectsOfType<TMP_Text>(false)", refresh);
+        Assert.DoesNotContain("FindObjectsOfType<TMP_Text>(true)", refresh);
+    }
+
     private static string FindRepositoryRoot()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);

@@ -222,6 +222,66 @@ internal static class NovelScenarioCandidateCollector
         return new NovelScenarioSnapshot(capturedRows, candidates, isComplete);
     }
 
+    public static (IReadOnlyList<string> Unresolved, int StaticHits, int KnownHits) FilterCandidates(
+        string rootSceneId,
+        NovelScenarioSnapshot scene,
+        Func<string, string, bool> hasStaticTranslation,
+        Func<string, bool> hasKnownTranslation
+    )
+    {
+        var seenInRows = new HashSet<string>(StringComparer.Ordinal);
+        var missingStaticInAnySegment = new HashSet<string>(StringComparer.Ordinal);
+        string activeSceneId = rootSceneId ?? string.Empty;
+
+        for (int i = 0; i < scene.Rows.Count; i++)
+        {
+            var row = scene.Rows[i];
+            if (row == null || row.Count == 0)
+                continue;
+
+            if (row.Count > 1
+                && string.Equals(row[0], "file", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrEmpty(row[1]))
+            {
+                activeSceneId = row[1];
+                continue;
+            }
+
+            if (!TryGetTranslatableText(row, out string text)
+                || !MachineTranslationTextProtection.HasKana(text))
+                continue;
+
+            seenInRows.Add(text);
+            if (!hasStaticTranslation(activeSceneId, text))
+                missingStaticInAnySegment.Add(text);
+        }
+
+        var unresolved = new List<string>(scene.Candidates.Count);
+        int staticHits = 0;
+        int knownHits = 0;
+        foreach (string candidate in scene.Candidates)
+        {
+            bool coveredByStatic = seenInRows.Contains(candidate)
+                ? !missingStaticInAnySegment.Contains(candidate)
+                : hasStaticTranslation(rootSceneId ?? string.Empty, candidate);
+            if (coveredByStatic)
+            {
+                staticHits++;
+                continue;
+            }
+
+            if (hasKnownTranslation(candidate))
+            {
+                knownHits++;
+                continue;
+            }
+
+            unresolved.Add(candidate);
+        }
+
+        return (unresolved, staticHits, knownHits);
+    }
+
     internal static bool TryGetTranslatableText(
         IReadOnlyList<string> row,
         out string text
@@ -242,6 +302,12 @@ internal static class NovelScenarioCandidateCollector
 }
 
 internal readonly record struct NovelScriptTranslationTarget(string Source, string Template);
+
+internal sealed record NovelScriptBatchPlan(
+    NovelScriptTranslationBatch Batch,
+    IReadOnlyList<string> FallbackCandidates,
+    IReadOnlyCollection<string> ReservedTemplates
+);
 
 internal static class NovelScriptTranslationProtocol
 {
@@ -278,6 +344,9 @@ internal static class NovelScriptTranslationProtocol
 
 internal sealed class NovelScriptTranslationBatch
 {
+    public const int DefaultMaxTargetsPerBatch = 24;
+    public const int DefaultContextPaddingRows = 16;
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -359,6 +428,130 @@ internal sealed class NovelScriptTranslationBatch
     public string Prompt { get; }
 
     public int TargetCount => _targets.Count;
+
+    public static IReadOnlyList<NovelScriptBatchPlan> CreateBatches(
+        string sceneId,
+        NovelScenarioSnapshot scene,
+        IReadOnlyList<NovelScriptTranslationTarget> targets,
+        int maxTargetsPerBatch = DefaultMaxTargetsPerBatch,
+        int contextPaddingRows = DefaultContextPaddingRows
+    )
+    {
+        int chunkSize = Math.Max(1, maxTargetsPerBatch);
+        int padding = Math.Max(0, contextPaddingRows);
+        var orderedGroups = new List<(string Template, List<NovelScriptTranslationTarget> Items)>();
+        var groupIndexByTemplate = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        foreach (var target in targets)
+        {
+            if (string.IsNullOrEmpty(target.Source) || string.IsNullOrEmpty(target.Template))
+                continue;
+
+            if (!groupIndexByTemplate.TryGetValue(target.Template, out int groupIndex))
+            {
+                groupIndex = orderedGroups.Count;
+                groupIndexByTemplate.Add(target.Template, groupIndex);
+                orderedGroups.Add((target.Template, new List<NovelScriptTranslationTarget>()));
+            }
+
+            orderedGroups[groupIndex].Items.Add(target);
+        }
+
+        if (orderedGroups.Count == 0)
+            return Array.Empty<NovelScriptBatchPlan>();
+
+        if (orderedGroups.Count <= chunkSize)
+        {
+            var singleTemplates = orderedGroups
+                .Select(group => group.Template)
+                .ToHashSet(StringComparer.Ordinal);
+            var singleCandidates = orderedGroups
+                .SelectMany(group => group.Items.Select(item => item.Source))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            return
+            [
+                new NovelScriptBatchPlan(
+                    new NovelScriptTranslationBatch(sceneId, scene, targets),
+                    singleCandidates,
+                    singleTemplates
+                ),
+            ];
+        }
+
+        var firstRowBySource = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (int i = 0; i < scene.Rows.Count; i++)
+        {
+            if (NovelScenarioCandidateCollector.TryGetTranslatableText(
+                    scene.Rows[i],
+                    out string text
+                ))
+                firstRowBySource.TryAdd(text, i);
+        }
+
+        var plans = new List<NovelScriptBatchPlan>(
+            (orderedGroups.Count + chunkSize - 1) / chunkSize
+        );
+        for (int offset = 0; offset < orderedGroups.Count; offset += chunkSize)
+        {
+            int count = Math.Min(chunkSize, orderedGroups.Count - offset);
+            var chunkTargets = new List<NovelScriptTranslationTarget>();
+            var chunkTemplates = new HashSet<string>(StringComparer.Ordinal);
+            var chunkCandidates = new List<string>();
+            var seenSources = new HashSet<string>(StringComparer.Ordinal);
+            int minRow = int.MaxValue;
+            int maxRow = int.MinValue;
+
+            for (int i = 0; i < count; i++)
+            {
+                var group = orderedGroups[offset + i];
+                chunkTemplates.Add(group.Template);
+                foreach (var item in group.Items)
+                {
+                    chunkTargets.Add(item);
+                    if (seenSources.Add(item.Source))
+                    {
+                        chunkCandidates.Add(item.Source);
+                        if (firstRowBySource.TryGetValue(item.Source, out int rowIndex))
+                        {
+                            if (rowIndex < minRow)
+                                minRow = rowIndex;
+                            if (rowIndex > maxRow)
+                                maxRow = rowIndex;
+                        }
+                    }
+                }
+            }
+
+            NovelScenarioSnapshot chunkScene = scene;
+            if (minRow <= maxRow && scene.Rows.Count > 0)
+            {
+                int startRow = Math.Max(0, minRow - padding);
+                int endRow = Math.Min(scene.Rows.Count - 1, maxRow + padding);
+                if (startRow > 0 || endRow < scene.Rows.Count - 1)
+                {
+                    var slicedRows = new List<IReadOnlyList<string>>(endRow - startRow + 1);
+                    for (int row = startRow; row <= endRow; row++)
+                        slicedRows.Add(scene.Rows[row]);
+                    chunkScene = new NovelScenarioSnapshot(
+                        slicedRows,
+                        chunkCandidates,
+                        scene.IsComplete
+                    );
+                }
+            }
+
+            plans.Add(
+                new NovelScriptBatchPlan(
+                    new NovelScriptTranslationBatch(sceneId, chunkScene, chunkTargets),
+                    chunkCandidates,
+                    chunkTemplates
+                )
+            );
+        }
+
+        return plans;
+    }
 
     public bool TryParseResponse(
         string? response,

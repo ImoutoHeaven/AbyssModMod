@@ -12,7 +12,6 @@ using Project.Master;
 using Project.Master.NoaMessagePack;
 using TMPro;
 using Utility.Fonts;
-using Utility.Toast;
 
 namespace AbyssMod.Services;
 
@@ -74,6 +73,7 @@ public class TranslationManager
 
     private readonly ConcurrentDictionary<string, Task> _loadingNovels = new();
     private readonly ConcurrentDictionary<string, byte> _blockedNovels = new();
+    private static readonly TimeSpan MainThreadNovelWaitBudget = TimeSpan.FromMilliseconds(1500);
     private readonly NovelTranslationLoadPolicy _novelLoadPolicy = new(TimeSpan.FromSeconds(30));
     private volatile TranslationSnapshot _snapshot = TranslationSnapshot.Empty;
 
@@ -113,7 +113,7 @@ public class TranslationManager
     public Task EnsureStaticTranslationsLoadedAsync()
     {
         lock (_loadLock)
-            return _loadTask ??= LoadTranslationAsync();
+            return _loadTask ??= Task.Run(LoadTranslationAsync);
     }
 
     public void EnsureStaticTranslationsLoaded()
@@ -151,9 +151,10 @@ public class TranslationManager
         var loadedFieldTables =
             new Dictionary<string, Dictionary<string, Dictionary<string, string>>>();
 
-        await _cache.FetchManifestAsync();
+        await _cache.FetchManifestAsync().ConfigureAwait(false);
+        bool notifyMissingRemoteTables = _cache.IsRemoteAvailable;
 
-        var bundle = await _cache.LoadStaticBundleAsync();
+        var bundle = await _cache.LoadStaticBundleAsync().ConfigureAwait(false);
         if (bundle != null)
         {
             foreach (var (type, fields) in bundle)
@@ -166,7 +167,8 @@ public class TranslationManager
         else
         {
             Logger.Warn("MasterData static translation bundle load failed.");
-            Toast.Warn("加载失败", "MasterData 静态翻译合并包加载失败");
+            if (notifyMissingRemoteTables)
+                SafeToast.Warn("加载失败", "MasterData 静态翻译合并包加载失败");
         }
 
         var tasks = new Dictionary<string, Task<Dictionary<string, string>>>
@@ -175,7 +177,7 @@ public class TranslationManager
         };
         var uiTextsTask = _cache.LoadUiTextsAsync();
 
-        await Task.WhenAll(tasks.Values.Cast<Task>().Append(uiTextsTask));
+        await Task.WhenAll(tasks.Values.Cast<Task>().Append(uiTextsTask)).ConfigureAwait(false);
 
         foreach (var (type, task) in tasks)
         {
@@ -187,8 +189,8 @@ public class TranslationManager
             else
             {
                 Logger.Warn($"Translation load failed [{type}]");
-                if (CriticalTypes.Contains(type))
-                    Toast.Warn("加载失败", $"翻译加载失败: {type}");
+                if (notifyMissingRemoteTables && CriticalTypes.Contains(type))
+                    SafeToast.Warn("加载失败", $"翻译加载失败: {type}");
             }
         }
 
@@ -204,7 +206,8 @@ public class TranslationManager
         else
         {
             Logger.Warn("Contextual UI text translation load failed.");
-            Toast.Warn("加载失败", "翻译加载失败: ui_texts");
+            if (notifyMissingRemoteTables)
+                SafeToast.Warn("加载失败", "翻译加载失败: ui_texts");
         }
 
         var loadedNames = loadedTables.TryGetValue(TranslationPaths.Names, out var names)
@@ -223,7 +226,8 @@ public class TranslationManager
                 ? abilityDetails
                 : new Dictionary<string, string>();
 
-        var loadedTexts = await BuildLocalAddOnFallbackAsync(loadedTables, loadedFieldTables);
+        var loadedTexts = await BuildLocalAddOnFallbackAsync(loadedTables, loadedFieldTables)
+            .ConfigureAwait(false);
         AbilityTextMatcher.Rebuild(loadedAbilityDescriptions);
         TemplateTextMatcher.Rebuild(loadedTexts);
 
@@ -263,7 +267,7 @@ public class TranslationManager
         if (localCategories.Count > 0)
         {
             var localTasks = localCategories.Select(cat => _cache.LoadAsync(cat)).ToList();
-            await Task.WhenAll(localTasks);
+            await Task.WhenAll(localTasks).ConfigureAwait(false);
             for (int i = 0; i < localCategories.Count; i++)
                 MergeInto(
                     merged,
@@ -330,9 +334,9 @@ public class TranslationManager
         Logger.Info($"Text fallback '{label}' merged. Added: {merged} (source: {source.Count})");
     }
 
-    private async Task GetNovelTranslationAsync(string novelId)
+    private async Task GetNovelTranslationAsync(string novelId, bool forceRefresh = false)
     {
-        if (Novels.ContainsKey(novelId))
+        if (!forceRefresh && Novels.ContainsKey(novelId))
             return;
 
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -340,23 +344,25 @@ public class TranslationManager
 
         if (existingTask != tcs.Task)
         {
-            await existingTask;
+            await existingTask.ConfigureAwait(false);
             return;
         }
 
         try
         {
-            var translations = await _cache.LoadAsync(TranslationPaths.Novels, novelId);
+            var translations = await _cache.LoadAsync(TranslationPaths.Novels, novelId)
+                .ConfigureAwait(false);
             if (translations != null)
             {
                 Novels[novelId] = translations;
                 _novelLoadPolicy.MarkSucceeded(novelId);
-                Logger.Info($"Scenario translation loaded. Total: {translations.Count}");
+                Logger.Info($"Scenario translation loaded [{novelId}]. Total: {translations.Count}");
             }
             else
             {
                 Logger.Warn($"Translations loaded failed: {novelId}");
-                Toast.Warn("加载失败", $"剧本ID: {novelId}");
+                if (_cache.IsRemoteAvailable && !Config.MTEnabled.Value)
+                    SafeToast.Warn("加载失败", $"剧本ID: {novelId}");
                 _novelLoadPolicy.MarkFailed(novelId, DateTimeOffset.UtcNow);
             }
             tcs.SetResult();
@@ -375,25 +381,58 @@ public class TranslationManager
 
     public void RequestNovelTranslation(string novelId)
     {
+        var now = DateTimeOffset.UtcNow;
         if (string.IsNullOrEmpty(novelId)
-            || !_novelLoadPolicy.CanRequest(novelId, DateTimeOffset.UtcNow)
-            || !CanLoadRemoteNovel(novelId)
             || Novels.ContainsKey(novelId)
-            || _loadingNovels.ContainsKey(novelId))
+            || _loadingNovels.ContainsKey(novelId)
+            || !_novelLoadPolicy.CanRequest(novelId, now)
+            || !CanLoadRemoteNovel(novelId))
             return;
+
+        if (!_cache.IsRemoteAvailable
+            && _cache.IsRemoteConfigured
+            && !_cache.HasLocalCache(TranslationPaths.Novels, novelId))
+        {
+            _novelLoadPolicy.MarkFailed(novelId, now);
+            return;
+        }
 
         _ = Task.Run(() => GetNovelTranslationAsync(novelId));
     }
 
     public void EnsureNovelTranslationLoaded(string novelId)
     {
+        var now = DateTimeOffset.UtcNow;
         if (string.IsNullOrEmpty(novelId)
-            || !_novelLoadPolicy.CanRequest(novelId, DateTimeOffset.UtcNow)
-            || !CanLoadRemoteNovel(novelId)
-            || Novels.ContainsKey(novelId))
+            || Novels.ContainsKey(novelId)
+            || !_novelLoadPolicy.CanRequest(novelId, now)
+            || !CanLoadRemoteNovel(novelId))
             return;
 
-        GetNovelTranslationAsync(novelId).GetAwaiter().GetResult();
+        var local = _cache.TryLoadLocalOnly(TranslationPaths.Novels, novelId);
+        if (local != null)
+        {
+            Novels[novelId] = local;
+            _novelLoadPolicy.MarkSucceeded(novelId);
+            if (!_cache.IsLocalCacheCurrent(TranslationPaths.Novels, novelId))
+                _ = Task.Run(() => GetNovelTranslationAsync(novelId, forceRefresh: true));
+            return;
+        }
+
+        if (!_cache.IsRemoteConfigured)
+        {
+            Novels[novelId] = new Dictionary<string, string>();
+            _novelLoadPolicy.MarkSucceeded(novelId);
+            return;
+        }
+
+        if (!_cache.IsRemoteAvailable)
+        {
+            _novelLoadPolicy.MarkFailed(novelId, now);
+            return;
+        }
+
+        Task.Run(() => GetNovelTranslationAsync(novelId)).Wait(MainThreadNovelWaitBudget);
     }
 
     private bool CanLoadRemoteNovel(string novelId)

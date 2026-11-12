@@ -23,6 +23,9 @@ public class Hotkey : MonoBehaviour
 
     private void Update()
     {
+        while (SafeToast.TryDequeue(out PendingToastMessage pendingToast))
+            Toast.Warn(pendingToast.Title, pendingToast.Message);
+
         ConfigAutoReload.Update(Time.unscaledTime);
         EnhancePatch.UpdateNovelLive2DScale();
         BattleSessionAutoSL.Update();
