@@ -185,7 +185,10 @@ public static class GeneralTextPatch
         try
         {
             return text.GetComponentInParent<NovelLetter>() != null
-                || NovelLetterTextIds.Contains(text.GetInstanceID());
+                || NovelLetterTextIds.Contains(text.GetInstanceID())
+                || text.GetComponentInParent<NovelSelectButtonComponent>() != null
+                || text.GetComponentInParent<DotNovelBalloonComponent>() != null
+                || text.GetComponentInParent<NovelMessageTextComponent>() != null;
         }
         catch { }
 

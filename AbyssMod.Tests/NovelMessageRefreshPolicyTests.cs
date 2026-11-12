@@ -11,7 +11,7 @@ public class NovelMessageRefreshPolicyTests
         Assert.False(NovelMessageRefreshPolicy.ShouldRefresh(
             typewriterFinished: false,
             source: "わわわわ～～～っ！",
-            lastRefreshedSource: null,
+            displayed: "わわわわ～～～っ！",
             translated: "哇哇哇哇～～～！"));
     }
 
@@ -21,18 +21,24 @@ public class NovelMessageRefreshPolicyTests
         Assert.True(NovelMessageRefreshPolicy.ShouldRefresh(
             typewriterFinished: true,
             source: "わわわわ～～～っ！",
-            lastRefreshedSource: null,
+            displayed: "わわわわ～～～っ！",
             translated: "哇哇哇哇～～～！"));
     }
 
     [Fact]
-    public void Does_not_refresh_the_same_message_twice()
+    public void Does_not_refresh_when_displayed_translation_is_unchanged_but_upgrades_when_script_overrides_sentence()
     {
         Assert.False(NovelMessageRefreshPolicy.ShouldRefresh(
             typewriterFinished: true,
-            source: "わわわわ～～～っ！",
-            lastRefreshedSource: "わわわわ～～～っ！",
-            translated: "哇哇哇哇～～～！"));
+            source: "ファリスの声だ",
+            displayed: "是法里斯的声音",
+            translated: "是法里斯的声音"));
+
+        Assert.True(NovelMessageRefreshPolicy.ShouldRefresh(
+            typewriterFinished: true,
+            source: "ファリスの声だ",
+            displayed: "是法里斯的声音",
+            translated: "是法莉丝的声音"));
     }
 
     [Fact]
@@ -58,7 +64,7 @@ public class NovelMessageRefreshPolicyTests
             translationEnabled: false,
             typewriterFinished: true,
             source: "わわわわ～～～っ！",
-            lastRefreshedSource: null,
+            displayed: "わわわわ～～～っ！",
             translated: "哇哇哇哇～～～！"));
     }
 
@@ -95,13 +101,19 @@ public class NovelMessageRefreshPolicyTests
     }
 
     [Fact]
-    public void Tracks_an_untranslated_complete_message_from_the_current_window()
+    public void Tracks_untranslated_and_fallback_translated_messages_from_the_current_window()
     {
         Assert.True(NovelMessageRefreshPolicy.ShouldTrackRefreshCandidate(
             translationEnabled: true,
             belongsToCurrentMessage: true,
             source: "わわわわ～～～っ！",
             displayed: "わわわわ～～～っ！"));
+
+        Assert.True(NovelMessageRefreshPolicy.ShouldTrackRefreshCandidate(
+            translationEnabled: true,
+            belongsToCurrentMessage: true,
+            source: "ファリスの声だ",
+            displayed: "是法里斯的声音"));
     }
 
     [Theory]
@@ -144,5 +156,49 @@ public class NovelMessageRefreshPolicyTests
     )
     {
         Assert.Equal(expected, NovelMessageRefreshPolicy.HasAuthoritativeTranslation(translated));
+    }
+
+    [Fact]
+    public void Overlay_tracker_clears_stale_kana_entry_when_replaced_by_non_kana_message()
+    {
+        var tracker = new NovelOverlayTracker<string>(System.StringComparer.Ordinal);
+        tracker.Record("center", source: "待って……", displayed: "待って……", trackForRefresh: true);
+        Assert.True(tracker.TryGetSource("center", out string tracked));
+        Assert.Equal("待って……", tracked);
+
+        // Next message on the same overlay has no kana ("……"); prior entry must be cleared
+        // so a late translation of "待って……" cannot overwrite "……".
+        tracker.Record("center", source: "……", displayed: "……", trackForRefresh: false);
+        Assert.False(tracker.TryGetSource("center", out _));
+        Assert.False(tracker.TryRefresh(
+            "center",
+            translationEnabled: true,
+            readyToDisplay: true,
+            translated: "等等……",
+            out _
+        ));
+    }
+
+    [Fact]
+    public void Overlay_tracker_preserves_distinct_choice_sources_when_initial_translations_collide()
+    {
+        var choices = new NovelOverlayTracker<int>();
+        choices.Record(0, source: "はい", displayed: "是", trackForRefresh: true);
+        choices.Record(1, source: "ええ", displayed: "是", trackForRefresh: true);
+
+        Assert.True(choices.TryGetSource(0, out string source0));
+        Assert.True(choices.TryGetSource(1, out string source1));
+        Assert.Equal("はい", source0);
+        Assert.Equal("ええ", source1);
+
+        // Identical Sentence translation does not trigger redundant replay.
+        Assert.False(choices.TryRefresh(0, true, true, "是", out _));
+        Assert.False(choices.TryRefresh(1, true, true, "是", out _));
+
+        // Distinct Script translations upgrade each choice slot independently without collision.
+        Assert.True(choices.TryRefresh(0, true, true, "好的", out string updated0));
+        Assert.True(choices.TryRefresh(1, true, true, "嗯", out string updated1));
+        Assert.Equal("好的", updated0);
+        Assert.Equal("嗯", updated1);
     }
 }

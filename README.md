@@ -333,9 +333,9 @@ Idle Exploration 的關閉行為也會維持 session 完整性：若在 close �
 
 1. 遊戲運行中，僅含假名的未命中日文才會按數字模板去重並加入待翻隊列；已譯文字不會再成為翻譯候選。
 2. `NovelMode=Script` 會在同一 scene 的 500 毫秒合併視窗內重置等待，合併連續捕獲並優先保留完整且行數最多的劇本，再把全部命令、人物名及參數按原始順序組成唯讀 scene。
-3. 含假名且仍缺譯文的文字會按劇本順序拆分為每批最多 24 句的帶穩定 ID targets（附帶前後劇本語境）；每批回應保持 target 數量、ID、順序與格式 token，校驗及持久化通過後即發布到既有 dialogue 快取。正在畫面顯示的當前台詞可即時走高優先級逐句補翻，待整批結果完成後再由整幕譯文覆蓋。
-4. Script 單批初次失敗後至少重試 3 次；重試 prompt 會附上上一輪的精確拒絕原因。該批嘗試失敗、劇本不完整，或使用 `sugoi` / `libre` 時回退高優先級 `Sentence` 劇情逐句隊列。
-5. Scene fallback 狀態會持久化到 `translations/other/{語言}.script-retry.json`。下一次取得完整 scene 時，Script 會忽略 fallback 產生的機翻快取並優先接管尚未開始執行的非急件 Sentence pending；已經 in-flight 或當前畫面急需的逐句請求會安全完成，不會被強制取消。
+3. 含假名且仍缺譯文的文字會按劇本順序拆分為每批最多 24 句的帶穩定 ID targets（附帶該批前後劇本語境），並在 `llmRequestPerSecond` 與 `llmRequestMaxInFlight` 範圍內按劇本順序並行發送各批請求；劇本合併等待與批次執行期間保留對應 target，避免重複觸發逐句請求。每批回應保持 target 數量、ID、順序與格式 token，校驗及持久化通過後即發布到既有 dialogue 快取，當前畫面台詞會在下一次文字刷新時自動替換為整幕譯文。
+4. Script 單批初次失敗後至少重試 3 次；重試 prompt 會附上上一輪的精確拒絕原因。該批嘗試失敗、劇本不完整，或使用 `sugoi` / `libre` 時回退 `Sentence` 劇情逐句隊列，並優先翻譯當前畫面正在顯示的台詞。
+5. Scene fallback 狀態會持久化到 `translations/other/{語言}.script-retry.json`。下一次取得完整 scene 時，Script 會忽略 fallback 產生的機翻快取並優先接管尚未開始執行的 Sentence pending；已經 in-flight 的逐句請求完成後不覆蓋已寫入的整幕譯文，若整幕譯文隨後完成則覆蓋快取並更新當前畫面。
 6. Sentence 模式下，新出現的文字會進入高優先級 FIFO，啟動遺留項目與週期清理項目走一般 FIFO。每連續處理 4 項高優先級文字後，會處理 1 項一般項目，避免週期重試飢餓。
 7. 所有請求共用 `llmRequestPerSecond` 啟動頻率限制及 `llmRequestMaxInFlight` 同時等待上限。
 8. 逐句請求失敗後會快速低優先級重試 `llmRetryCount` 次；耗盡後只在每次 `llmTranslatePeriod` 清理時重試。

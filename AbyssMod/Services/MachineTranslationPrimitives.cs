@@ -1,7 +1,12 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
@@ -148,7 +153,7 @@ internal sealed class TranslationQueue
         {
             if (isCompleted())
                 return false;
-            if (_reservations.Contains(template) && priority < TranslationPriority.Urgent)
+            if (_reservations.Contains(template))
                 return false;
 
             if (!_pending.TryGetValue(template, out var pending))
@@ -184,7 +189,7 @@ internal sealed class TranslationQueue
             }
             if (_pending.TryGetValue(template, out var pending))
             {
-                if (!pending.InFlight && pending.Priority < TranslationPriority.Urgent)
+                if (!pending.InFlight)
                 {
                     _pending.Remove(template);
                     _reservations.Add(template);
@@ -227,6 +232,9 @@ internal sealed class TranslationQueue
         string key = ContextualMachineTranslationProtocol.BuildPendingKey(contextPath, template);
         lock (_lock)
         {
+            if (_reservations.Contains(template))
+                return false;
+
             if (!_pending.TryGetValue(key, out var pending))
             {
                 pending = new PendingTranslation
@@ -552,6 +560,11 @@ internal sealed class ScriptAttemptCoordinator
 {
     private readonly RequestInFlightGate _gate;
     private readonly TranslationQueue _queue;
+    private readonly object _sync = new();
+    private readonly SortedSet<long> _waitingSequences = new();
+    private readonly List<ActiveAttempt> _activeAttempts = new();
+    private DateTimeOffset? _urgentBlockedSince;
+    private long _nextSequence;
     private int _waitingCount;
 
     public ScriptAttemptCoordinator(RequestInFlightGate gate, TranslationQueue queue)
@@ -560,6 +573,8 @@ internal sealed class ScriptAttemptCoordinator
         _queue = queue;
     }
 
+    public long NextSequence() => Interlocked.Increment(ref _nextSequence);
+
     public bool ShouldDeferNonUrgentDispatch =>
         Volatile.Read(ref _waitingCount) > 0 && !_queue.HasUrgentWork;
 
@@ -567,33 +582,62 @@ internal sealed class ScriptAttemptCoordinator
         Func<int> maximumInFlight,
         TimeSpan urgentPreemptGracePeriod,
         Func<bool> isActive,
-        Func<CancellationToken, Task<T>> executeAsync
+        Func<CancellationToken, Task<T>> executeAsync,
+        long sequence = 0,
+        CancellationToken waitCancellationToken = default,
+        Action onPreemptedBeforeRelease = null
     )
     {
+        long attemptSequence = sequence > 0 ? sequence : NextSequence();
         bool acquired = false;
-        while (isActive())
+        while (isActive() && !waitCancellationToken.IsCancellationRequested)
         {
             if (_queue.HasUrgentWork)
             {
-                await Task.Delay(15).ConfigureAwait(false);
+                try
+                {
+                    await Task.Delay(15, waitCancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
                 continue;
             }
 
+            lock (_sync)
+                _waitingSequences.Add(attemptSequence);
             Interlocked.Increment(ref _waitingCount);
             try
             {
-                while (isActive() && !_queue.HasUrgentWork)
+                while (isActive()
+                       && !waitCancellationToken.IsCancellationRequested
+                       && !_queue.HasUrgentWork)
                 {
-                    if (_gate.TryAcquire(Math.Max(1, maximumInFlight())))
+                    lock (_sync)
                     {
-                        acquired = true;
+                        if (_waitingSequences.Min == attemptSequence
+                            && _gate.TryAcquire(Math.Max(1, maximumInFlight())))
+                        {
+                            acquired = true;
+                            break;
+                        }
+                    }
+
+                    try
+                    {
+                        await Task.Delay(10, waitCancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
                         break;
                     }
-                    await Task.Delay(10).ConfigureAwait(false);
                 }
             }
             finally
             {
+                lock (_sync)
+                    _waitingSequences.Remove(attemptSequence);
                 Interlocked.Decrement(ref _waitingCount);
             }
 
@@ -611,19 +655,28 @@ internal sealed class ScriptAttemptCoordinator
         using var preemptCts = new CancellationTokenSource();
         using var doneCts = new CancellationTokenSource();
         int preempted = 0;
-        Task monitorTask = MonitorUrgentContentionAsync(
-            maximumInFlight,
-            urgentPreemptGracePeriod,
-            isActive,
+        var activeAttempt = new ActiveAttempt(
+            attemptSequence,
             () =>
             {
-                Interlocked.Exchange(ref preempted, 1);
+                if (Interlocked.Exchange(ref preempted, 1) != 0)
+                    return false;
                 try
                 {
                     preemptCts.Cancel();
                 }
                 catch (ObjectDisposedException) { }
-            },
+                return true;
+            }
+        );
+        lock (_sync)
+            _activeAttempts.Add(activeAttempt);
+
+        Task monitorTask = MonitorUrgentContentionAsync(
+            activeAttempt,
+            maximumInFlight,
+            urgentPreemptGracePeriod,
+            isActive,
             doneCts.Token
         );
 
@@ -634,11 +687,14 @@ internal sealed class ScriptAttemptCoordinator
         }
         catch (OperationCanceledException) when (Volatile.Read(ref preempted) == 1)
         {
+            onPreemptedBeforeRelease?.Invoke();
             return (true, true, default);
         }
         finally
         {
             doneCts.Cancel();
+            lock (_sync)
+                _activeAttempts.Remove(activeAttempt);
             try
             {
                 await monitorTask.ConfigureAwait(false);
@@ -649,31 +705,35 @@ internal sealed class ScriptAttemptCoordinator
     }
 
     private async Task MonitorUrgentContentionAsync(
+        ActiveAttempt currentAttempt,
         Func<int> maximumInFlight,
         TimeSpan gracePeriod,
         Func<bool> isActive,
-        Action onPreempt,
         CancellationToken stopToken
     )
     {
-        DateTimeOffset? blockedSince = null;
         while (!stopToken.IsCancellationRequested && isActive())
         {
             bool urgentBlocked = _queue.HasUrgentWork
                 && !_gate.HasAvailableSlot(Math.Max(1, maximumInFlight()));
-            if (urgentBlocked)
+            lock (_sync)
             {
-                var now = DateTimeOffset.UtcNow;
-                blockedSince ??= now;
-                if (now - blockedSince.Value >= gracePeriod)
+                if (!urgentBlocked)
                 {
-                    onPreempt();
-                    return;
+                    _urgentBlockedSince = null;
                 }
-            }
-            else
-            {
-                blockedSince = null;
+                else
+                {
+                    var now = DateTimeOffset.UtcNow;
+                    _urgentBlockedSince ??= now;
+                    if (now - _urgentBlockedSince.Value >= gracePeriod
+                        && IsLatestActiveAttemptNoLock(currentAttempt))
+                    {
+                        _urgentBlockedSince = now;
+                        if (currentAttempt.TryPreempt())
+                            return;
+                    }
+                }
             }
 
             try
@@ -687,6 +747,18 @@ internal sealed class ScriptAttemptCoordinator
         }
     }
 
+    private bool IsLatestActiveAttemptNoLock(ActiveAttempt candidate)
+    {
+        long maxSequence = long.MinValue;
+        for (int i = 0; i < _activeAttempts.Count; i++)
+        {
+            if (_activeAttempts[i].Sequence > maxSequence)
+                maxSequence = _activeAttempts[i].Sequence;
+        }
+
+        return candidate.Sequence == maxSequence;
+    }
+
     public async Task<(bool Succeeded, string FallbackReason, int Attempts)> ExecuteBatchWithRetriesAsync(
         NovelScriptTranslationBatch batch,
         int maximumAttempts,
@@ -698,16 +770,27 @@ internal sealed class ScriptAttemptCoordinator
         Func<int, bool, string, int> onRetryScheduled,
         Action<int, string> onRejected = null,
         Action<int, Exception> onRequestException = null,
-        Action<int> onPreempted = null
+        Action<int> onPreempted = null,
+        long sequence = 0,
+        CancellationToken waitCancellationToken = default,
+        Action<string> onTerminalFailure = null
     )
     {
+        long batchSequence = sequence > 0 ? sequence : NextSequence();
         string fallbackReason = "request-failed";
         int attempts = 0;
 
         for (int attempt = 1; attempt <= maximumAttempts && isActive(); attempt++)
         {
+            CancellationToken slotWaitToken = attempt == 1
+                ? waitCancellationToken
+                : CancellationToken.None;
+            if (slotWaitToken.IsCancellationRequested)
+                return (false, "aborted-before-start", 0);
+
             attempts = attempt;
             bool preempted = false;
+            bool isFinalAttempt = attempt == maximumAttempts;
             string previousFailure = attempt == 1 || fallbackReason == "preempted-by-urgent"
                 ? null
                 : fallbackReason;
@@ -716,46 +799,78 @@ internal sealed class ScriptAttemptCoordinator
                 previousFailure
             );
 
-            try
+            var outcome = await RunAttemptAsync(
+                maximumInFlight,
+                urgentPreemptGracePeriod,
+                isActive,
+                async ct =>
+                {
+                    try
+                    {
+                        string response = await sendPromptAsync(attempt, requestPrompt, ct)
+                            .ConfigureAwait(false);
+                        if (!batch.TryParseResponse(
+                                response,
+                                out var translations,
+                                out string rejectionReason
+                            ))
+                        {
+                            fallbackReason = rejectionReason;
+                            onRejected?.Invoke(attempt, rejectionReason);
+                            if (isFinalAttempt)
+                                onTerminalFailure?.Invoke(fallbackReason);
+                            return false;
+                        }
+
+                        if (!tryCommitTranslations(attempt, translations))
+                        {
+                            fallbackReason = "persist-failed";
+                            if (isFinalAttempt)
+                                onTerminalFailure?.Invoke(fallbackReason);
+                            return false;
+                        }
+
+                        fallbackReason = "ok";
+                        return true;
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        fallbackReason = "request-exception";
+                        onRequestException?.Invoke(attempt, ex);
+                        if (isFinalAttempt)
+                            onTerminalFailure?.Invoke(fallbackReason);
+                        return false;
+                    }
+                },
+                batchSequence,
+                slotWaitToken,
+                onPreemptedBeforeRelease: () =>
+                {
+                    if (isFinalAttempt)
+                        onTerminalFailure?.Invoke("preempted-by-urgent");
+                }
+            ).ConfigureAwait(false);
+
+            if (!outcome.Executed || !isActive())
             {
-                var outcome = await RunAttemptAsync(
-                    maximumInFlight,
-                    urgentPreemptGracePeriod,
-                    isActive,
-                    ct => sendPromptAsync(attempt, requestPrompt, ct)
-                ).ConfigureAwait(false);
-
-                if (!outcome.Executed || !isActive())
-                    return (false, "cancelled", attempts);
-
-                if (outcome.PreemptedByUrgent)
-                {
-                    preempted = true;
-                    fallbackReason = "preempted-by-urgent";
-                    onPreempted?.Invoke(attempt);
-                }
-                else if (!batch.TryParseResponse(
-                        outcome.Result,
-                        out var translations,
-                        out string rejectionReason
-                    ))
-                {
-                    fallbackReason = rejectionReason;
-                    onRejected?.Invoke(attempt, rejectionReason);
-                }
-                else if (!tryCommitTranslations(attempt, translations))
-                {
-                    fallbackReason = "persist-failed";
-                }
-                else
-                {
-                    return (true, "ok", attempts);
-                }
+                if (slotWaitToken.IsCancellationRequested && isActive())
+                    return (false, "aborted-before-start", 0);
+                return (false, "cancelled", attempts);
             }
-            catch (Exception ex)
+
+            if (outcome.PreemptedByUrgent)
             {
-                fallbackReason = "request-exception";
-                onRequestException?.Invoke(attempt, ex);
+                preempted = true;
+                fallbackReason = "preempted-by-urgent";
+                onPreempted?.Invoke(attempt);
+            }
+            else if (outcome.Result)
+            {
+                return (true, "ok", attempts);
             }
 
             if (attempt < maximumAttempts && isActive())
@@ -768,6 +883,186 @@ internal sealed class ScriptAttemptCoordinator
 
         return (false, fallbackReason, attempts);
     }
+
+    public async Task<bool> ExecuteScenePlansAsync(
+        IReadOnlyList<NovelScriptBatchPlan> plans,
+        TranslationReservationScope reservationScope,
+        int maximumAttempts,
+        Func<int> maximumInFlight,
+        TimeSpan urgentPreemptGracePeriod,
+        Func<bool> isActive,
+        Func<int, int, int, string, Action, CancellationToken, Task<string>> sendPromptAsync,
+        Func<int, int, int, Dictionary<string, string>, bool> tryCommitTranslations,
+        Func<int, int, int, bool, string, int> onRetryScheduled,
+        Action<int, int, IReadOnlyList<string>, string, int> onChunkFallback,
+        Action<int, int> onChunkCancelled = null,
+        Action<int, int, int, string> onRejected = null,
+        Action<int, int, int, Exception> onRequestException = null,
+        Action<int, int, int> onPreempted = null
+    )
+    {
+        if (plans == null || plans.Count == 0)
+            return true;
+
+        bool allSucceeded = true;
+        string upstreamAbortReason = null;
+        using var unstartedAbortCts = new CancellationTokenSource();
+        var chunkTasks = new List<Task<bool>>(plans.Count);
+        int chunkCount = plans.Count;
+
+        for (int index = 0; index < chunkCount; index++)
+        {
+            int chunkIndex = index + 1;
+            var plan = plans[index];
+            if (!isActive())
+            {
+                allSucceeded = false;
+                break;
+            }
+
+            if (unstartedAbortCts.IsCancellationRequested)
+            {
+                allSucceeded = false;
+                reservationScope.Release(plan.ReservedTemplates);
+                if (isActive())
+                    onChunkFallback?.Invoke(
+                        chunkIndex,
+                        chunkCount,
+                        plan.FallbackCandidates,
+                        $"upstream-chunk-{upstreamAbortReason ?? "request-failed"}",
+                        0
+                    );
+                continue;
+            }
+
+            long sequence = NextSequence();
+            var firstDispatchSignal = new TaskCompletionSource(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            chunkTasks.Add(
+                Task.Run(async () =>
+                {
+                    bool succeeded = false;
+                    string fallbackReason = "request-failed";
+                    int attempts = 0;
+                    try
+                    {
+                        var result = await ExecuteBatchWithRetriesAsync(
+                            plan.Batch,
+                            maximumAttempts,
+                            maximumInFlight,
+                            urgentPreemptGracePeriod,
+                            isActive,
+                            (attempt, requestPrompt, ct) => sendPromptAsync(
+                                chunkIndex,
+                                chunkCount,
+                                attempt,
+                                requestPrompt,
+                                () => firstDispatchSignal.TrySetResult(),
+                                ct
+                            ),
+                            (attempt, translations) => tryCommitTranslations(
+                                chunkIndex,
+                                chunkCount,
+                                attempt,
+                                translations
+                            ),
+                            (attempt, preempted, reason) => onRetryScheduled(
+                                chunkIndex,
+                                chunkCount,
+                                attempt,
+                                preempted,
+                                reason
+                            ),
+                            onRejected == null
+                                ? null
+                                : (attempt, reason) =>
+                                    onRejected(chunkIndex, chunkCount, attempt, reason),
+                            onRequestException == null
+                                ? null
+                                : (attempt, ex) =>
+                                    onRequestException(chunkIndex, chunkCount, attempt, ex),
+                            onPreempted == null
+                                ? null
+                                : attempt => onPreempted(chunkIndex, chunkCount, attempt),
+                            sequence,
+                            unstartedAbortCts.Token,
+                            reason =>
+                            {
+                                if (reason is "request-exception" or "empty-response" or "preempted-by-urgent")
+                                {
+                                    Interlocked.CompareExchange(
+                                        ref upstreamAbortReason,
+                                        reason,
+                                        null
+                                    );
+                                    try
+                                    {
+                                        unstartedAbortCts.Cancel();
+                                    }
+                                    catch (ObjectDisposedException) { }
+                                }
+                            }
+                        ).ConfigureAwait(false);
+
+                        succeeded = result.Succeeded;
+                        fallbackReason = result.FallbackReason;
+                        attempts = result.Attempts;
+                    }
+                    finally
+                    {
+                        firstDispatchSignal.TrySetResult();
+                        reservationScope.Release(plan.ReservedTemplates);
+                    }
+
+                    if (succeeded)
+                        return true;
+
+                    if (fallbackReason == "cancelled")
+                    {
+                        onChunkCancelled?.Invoke(chunkIndex, chunkCount);
+                        return false;
+                    }
+
+                    if (fallbackReason == "aborted-before-start")
+                    {
+                        if (isActive())
+                            onChunkFallback?.Invoke(
+                                chunkIndex,
+                                chunkCount,
+                                plan.FallbackCandidates,
+                                $"upstream-chunk-{upstreamAbortReason ?? "request-failed"}",
+                                0
+                            );
+                        return false;
+                    }
+
+                    if (isActive())
+                        onChunkFallback?.Invoke(
+                            chunkIndex,
+                            chunkCount,
+                            plan.FallbackCandidates,
+                            fallbackReason,
+                            attempts
+                        );
+                    return false;
+                })
+            );
+
+            await firstDispatchSignal.Task.ConfigureAwait(false);
+        }
+
+        bool[] outcomes = await Task.WhenAll(chunkTasks).ConfigureAwait(false);
+        for (int i = 0; i < outcomes.Length; i++)
+        {
+            if (!outcomes[i])
+                allSucceeded = false;
+        }
+
+        return allSucceeded;
+    }
+
+    private sealed record ActiveAttempt(long Sequence, Func<bool> TryPreempt);
 }
 
 internal static class MachineTranslationHttp
@@ -781,10 +1076,113 @@ internal static class MachineTranslationHttp
         using var response = await client
             .SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken)
             .ConfigureAwait(false);
-        string body = await response.Content
+        var body = await response.Content
             .ReadAsStringAsync(cancellationToken)
             .ConfigureAwait(false);
         return ((int)response.StatusCode, response.IsSuccessStatusCode, body);
+    }
+}
+
+internal static class MachineTranslationPersistence
+{
+    private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
+    public static bool TryPersistSentence(
+        object syncRoot,
+        string path,
+        ConcurrentDictionary<string, string> cache,
+        string template,
+        string translated,
+        out bool persistedNew,
+        Action<Exception> onError = null
+    )
+    {
+        lock (syncRoot)
+        {
+            if (cache.ContainsKey(template))
+            {
+                persistedNew = false;
+                return true;
+            }
+
+            if (!WriteEntriesNoLock(
+                    path,
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        [template] = translated,
+                    },
+                    onError
+                ))
+            {
+                persistedNew = false;
+                return false;
+            }
+
+            cache[template] = translated;
+            persistedNew = true;
+            return true;
+        }
+    }
+
+    public static bool TryPersistScript(
+        object syncRoot,
+        string path,
+        ConcurrentDictionary<string, string> cache,
+        IReadOnlyDictionary<string, string> translations,
+        Action<Exception> onError = null
+    )
+    {
+        lock (syncRoot)
+        {
+            if (!WriteEntriesNoLock(path, translations, onError))
+                return false;
+
+            foreach (var pair in translations)
+                cache[pair.Key] = pair.Value;
+            return true;
+        }
+    }
+
+    private static bool WriteEntriesNoLock(
+        string path,
+        IReadOnlyDictionary<string, string> translations,
+        Action<Exception> onError
+    )
+    {
+        try
+        {
+            Dictionary<string, string> dict;
+            if (File.Exists(path))
+            {
+                string raw = File.ReadAllText(path, Utf8NoBom);
+                dict = JsonSerializer.Deserialize<Dictionary<string, string>>(raw)
+                    ?? new Dictionary<string, string>(StringComparer.Ordinal);
+            }
+            else
+            {
+                dict = new Dictionary<string, string>(StringComparer.Ordinal);
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir))
+                    Directory.CreateDirectory(dir);
+            }
+
+            foreach (var pair in translations)
+                dict[pair.Key] = pair.Value;
+
+            File.WriteAllText(path, JsonSerializer.Serialize(dict, JsonOptions), Utf8NoBom);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            onError?.Invoke(ex);
+            return false;
+        }
     }
 }
 

@@ -43,6 +43,7 @@ internal sealed class NovelScriptSceneCoalescer
 {
     private readonly object _lock = new();
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
+    private readonly List<DispatchLease> _activeLeases = new();
 
     public int Submit(
         string sceneId,
@@ -51,27 +52,56 @@ internal sealed class NovelScriptSceneCoalescer
         out int selectedRows
     )
     {
+        var incomingTemplates = BuildTemplateSet(candidates);
         lock (_lock)
         {
             int generation = 1;
             NovelScriptSceneWork selected = new(scene, candidates.ToArray());
+            HashSet<string> selectedTemplates = incomingTemplates;
             if (_entries.TryGetValue(sceneId, out Entry? current))
             {
                 generation = current.Generation + 1;
                 if (!IsBetter(scene, current.Work.Scene))
+                {
                     selected = current.Work;
+                    selectedTemplates = current.Templates;
+                }
             }
 
-            _entries[sceneId] = new Entry(generation, selected);
+            _entries[sceneId] = new Entry(generation, selected, selectedTemplates);
             selectedRows = selected.Scene.Rows.Count;
             return generation;
         }
     }
 
-    public bool TryTake(
+    public bool IsHolding(string template)
+    {
+        if (string.IsNullOrEmpty(template))
+            return false;
+
+        lock (_lock)
+        {
+            foreach (var entry in _entries.Values)
+            {
+                if (entry.Templates.Contains(template))
+                    return true;
+            }
+
+            for (int i = 0; i < _activeLeases.Count; i++)
+            {
+                if (_activeLeases[i].Templates.Contains(template))
+                    return true;
+            }
+
+            return false;
+        }
+    }
+
+    public bool TryBeginDispatch(
         string sceneId,
         int generation,
-        out NovelScriptSceneWork? work
+        out NovelScriptSceneWork? work,
+        out IDisposable? lease
     )
     {
         lock (_lock)
@@ -80,13 +110,39 @@ internal sealed class NovelScriptSceneCoalescer
                 || current.Generation != generation)
             {
                 work = null;
+                lease = null;
                 return false;
             }
 
             _entries.Remove(sceneId);
+            var dispatchLease = new DispatchLease(this, current.Templates);
+            _activeLeases.Add(dispatchLease);
             work = current.Work;
+            lease = dispatchLease;
             return true;
         }
+    }
+
+    private void ReleaseLease(DispatchLease lease)
+    {
+        lock (_lock)
+            _activeLeases.Remove(lease);
+    }
+
+    private static HashSet<string> BuildTemplateSet(IReadOnlyList<string> candidates)
+    {
+        var templates = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            string source = candidates[i];
+            if (string.IsNullOrWhiteSpace(source))
+                continue;
+            var (template, _) = MachineTranslationTemplate.Normalize(source);
+            if (!string.IsNullOrEmpty(template))
+                templates.Add(template);
+        }
+
+        return templates;
     }
 
     private static bool IsBetter(
@@ -99,13 +155,38 @@ internal sealed class NovelScriptSceneCoalescer
         return incoming.Rows.Count >= current.Rows.Count;
     }
 
-    private sealed record Entry(int Generation, NovelScriptSceneWork Work);
+    private sealed record Entry(
+        int Generation,
+        NovelScriptSceneWork Work,
+        HashSet<string> Templates
+    );
+
+    private sealed class DispatchLease : IDisposable
+    {
+        private readonly NovelScriptSceneCoalescer _owner;
+        private int _disposed;
+
+        public DispatchLease(NovelScriptSceneCoalescer owner, HashSet<string> templates)
+        {
+            _owner = owner;
+            Templates = templates;
+        }
+
+        public HashSet<string> Templates { get; }
+
+        public void Dispose()
+        {
+            if (System.Threading.Interlocked.Exchange(ref _disposed, 1) == 0)
+                _owner.ReleaseLease(this);
+        }
+    }
 }
 
 internal sealed class NovelScriptRetryRegistry
 {
     private readonly object _lock = new();
     private readonly HashSet<string> _scenes;
+    private readonly Dictionary<string, long> _failureEpochs = new(StringComparer.Ordinal);
 
     public NovelScriptRetryRegistry()
         : this(Array.Empty<string>()) { }
@@ -130,16 +211,43 @@ internal sealed class NovelScriptRetryRegistry
             return _scenes.Contains(sceneId);
     }
 
+    public long GetFailureEpoch(string sceneId)
+    {
+        if (string.IsNullOrEmpty(sceneId))
+            return 0;
+
+        lock (_lock)
+            return _failureEpochs.TryGetValue(sceneId, out long epoch) ? epoch : 0;
+    }
+
     public bool Mark(string sceneId)
     {
+        if (string.IsNullOrEmpty(sceneId))
+            return false;
+
         lock (_lock)
-            return !string.IsNullOrEmpty(sceneId) && _scenes.Add(sceneId);
+        {
+            _failureEpochs[sceneId] =
+                (_failureEpochs.TryGetValue(sceneId, out long epoch) ? epoch : 0) + 1;
+            return _scenes.Add(sceneId);
+        }
     }
 
     public bool Complete(string sceneId)
     {
         lock (_lock)
             return _scenes.Remove(sceneId);
+    }
+
+    public bool TryComplete(string sceneId, long expectedFailureEpoch)
+    {
+        lock (_lock)
+        {
+            long current = _failureEpochs.TryGetValue(sceneId, out long epoch) ? epoch : 0;
+            if (current != expectedFailureEpoch)
+                return false;
+            return _scenes.Remove(sceneId);
+        }
     }
 
     public string Serialize()
@@ -460,33 +568,21 @@ internal sealed class NovelScriptTranslationBatch
         if (orderedGroups.Count == 0)
             return Array.Empty<NovelScriptBatchPlan>();
 
-        if (orderedGroups.Count <= chunkSize)
-        {
-            var singleTemplates = orderedGroups
-                .Select(group => group.Template)
-                .ToHashSet(StringComparer.Ordinal);
-            var singleCandidates = orderedGroups
-                .SelectMany(group => group.Items.Select(item => item.Source))
-                .Distinct(StringComparer.Ordinal)
-                .ToList();
-            return
-            [
-                new NovelScriptBatchPlan(
-                    new NovelScriptTranslationBatch(sceneId, scene, targets),
-                    singleCandidates,
-                    singleTemplates
-                ),
-            ];
-        }
-
-        var firstRowBySource = new Dictionary<string, int>(StringComparer.Ordinal);
+        var rowSpanBySource = new Dictionary<string, (int MinRow, int MaxRow)>(
+            StringComparer.Ordinal
+        );
         for (int i = 0; i < scene.Rows.Count; i++)
         {
             if (NovelScenarioCandidateCollector.TryGetTranslatableText(
                     scene.Rows[i],
                     out string text
                 ))
-                firstRowBySource.TryAdd(text, i);
+            {
+                if (rowSpanBySource.TryGetValue(text, out var span))
+                    rowSpanBySource[text] = (span.MinRow, i);
+                else
+                    rowSpanBySource.Add(text, (i, i));
+            }
         }
 
         var plans = new List<NovelScriptBatchPlan>(
@@ -512,12 +608,12 @@ internal sealed class NovelScriptTranslationBatch
                     if (seenSources.Add(item.Source))
                     {
                         chunkCandidates.Add(item.Source);
-                        if (firstRowBySource.TryGetValue(item.Source, out int rowIndex))
+                        if (rowSpanBySource.TryGetValue(item.Source, out var span))
                         {
-                            if (rowIndex < minRow)
-                                minRow = rowIndex;
-                            if (rowIndex > maxRow)
-                                maxRow = rowIndex;
+                            if (span.MinRow < minRow)
+                                minRow = span.MinRow;
+                            if (span.MaxRow > maxRow)
+                                maxRow = span.MaxRow;
                         }
                     }
                 }

@@ -175,23 +175,23 @@ public class NovelScenarioCandidateCollectorTests
     }
 
     [Fact]
-    public void Scene_coalescer_keeps_the_largest_complete_capture_until_the_latest_generation()
+    public void Scene_coalescer_holds_templates_until_dispatch_lease_releases()
     {
         var coalescer = new NovelScriptSceneCoalescer();
         NovelScenarioSnapshot shortScene = NovelScenarioCandidateCollector.Capture(
-            [["message", "A", "短い"]],
+            [["message", "A", "短い10回"]],
             isComplete: true
         );
         NovelScenarioSnapshot fullScene = NovelScenarioCandidateCollector.Capture(
             [
-                ["message", "A", "短い"],
+                ["message", "A", "短い10回"],
                 ["message", "B", "長い場面です"],
             ],
             isComplete: true
         );
         NovelScenarioSnapshot largerButIncomplete = NovelScenarioCandidateCollector.Capture(
             [
-                ["message", "A", "短い"],
+                ["message", "A", "短い10回"],
                 ["message", "B", "長い場面です"],
                 ["message", "C", "未完成です"],
             ],
@@ -199,21 +199,37 @@ public class NovelScenarioCandidateCollectorTests
         );
 
         int generation1 = coalescer.Submit("scene", shortScene, shortScene.Candidates, out _);
+        Assert.True(coalescer.IsHolding("短い{0}回"));
+
         int generation2 = coalescer.Submit("scene", fullScene, fullScene.Candidates, out _);
+        Assert.True(coalescer.IsHolding("長い場面です"));
+
         int generation3 = coalescer.Submit(
             "scene",
             largerButIncomplete,
             largerButIncomplete.Candidates,
             out int selectedRows
         );
+        Assert.False(coalescer.IsHolding("未完成です"));
 
-        Assert.False(coalescer.TryTake("scene", generation1, out _));
-        Assert.False(coalescer.TryTake("scene", generation2, out _));
-        Assert.True(coalescer.TryTake("scene", generation3, out var work));
+        Assert.False(coalescer.TryBeginDispatch("scene", generation1, out _, out _));
+        Assert.False(coalescer.TryBeginDispatch("scene", generation2, out _, out _));
+        Assert.True(
+            coalescer.TryBeginDispatch("scene", generation3, out var work, out var lease)
+        );
         Assert.NotNull(work);
+        Assert.NotNull(lease);
         Assert.Equal(2, selectedRows);
         Assert.True(work.Scene.IsComplete);
         Assert.Equal(fullScene.Candidates, work.Candidates);
+
+        // Templates remain held during PrepareNovelScene until reservations take over.
+        Assert.True(coalescer.IsHolding("短い{0}回"));
+        Assert.True(coalescer.IsHolding("長い場面です"));
+
+        lease!.Dispose();
+        Assert.False(coalescer.IsHolding("短い{0}回"));
+        Assert.False(coalescer.IsHolding("長い場面です"));
     }
 
     [Theory]
@@ -266,11 +282,22 @@ public class NovelScenarioCandidateCollectorTests
     }
 
     [Fact]
-    public void Script_retry_registry_survives_restart_until_scene_translation_succeeds()
+    public void Script_retry_registry_survives_restart_and_guards_against_concurrent_failures()
     {
         var registry = new NovelScriptRetryRegistry();
         Assert.True(registry.Mark("hmr_11120100031"));
+        long startEpoch = registry.GetFailureEpoch("hmr_11120100031");
 
+        // A second concurrent capture of the same scene fails before the first finishes.
+        Assert.False(registry.Mark("hmr_11120100031"));
+        Assert.False(registry.TryComplete("hmr_11120100031", startEpoch));
+        Assert.True(registry.Contains("hmr_11120100031"));
+
+        long latestEpoch = registry.GetFailureEpoch("hmr_11120100031");
+        Assert.True(registry.TryComplete("hmr_11120100031", latestEpoch));
+        Assert.False(registry.Contains("hmr_11120100031"));
+
+        Assert.True(registry.Mark("hmr_11120100031"));
         Assert.True(NovelScriptRetryRegistry.TryDeserialize(
             registry.Serialize(),
             out var restored
@@ -344,6 +371,35 @@ public class NovelScenarioCandidateCollectorTests
         Assert.Single(groupedPlans);
         Assert.Equal(1, groupedPlans[0].Batch.TargetCount);
         Assert.Equal(60, groupedPlans[0].FallbackCandidates.Count);
+
+        // Even when targets fit in a single batch (e.g. 1 repeated line in a large scene),
+        // CreateBatches slices surrounding rows across all occurrences of that target.
+        var sparseRows = new List<IReadOnlyList<string>>();
+        for (int i = 0; i < 80; i++)
+            sparseRows.Add(["wait", $"{i}"]);
+        sparseRows[20] = ["message", "A", "繰り返す台詞"];
+        sparseRows[35] = ["message", "A", "繰り返す台詞"];
+        NovelScenarioSnapshot sparseScene = NovelScenarioCandidateCollector.Capture(
+            sparseRows,
+            isComplete: true
+        );
+        var singleSliced = NovelScriptTranslationBatch.CreateBatches(
+            "mas_1001010101",
+            sparseScene,
+            [new NovelScriptTranslationTarget("繰り返す台詞", "繰り返す台詞")],
+            maxTargetsPerBatch: 24,
+            contextPaddingRows: 4
+        );
+        Assert.Single(singleSliced);
+        using JsonDocument slicedDoc = JsonDocument.Parse(singleSliced[0].Batch.Prompt);
+        Assert.Equal(24, slicedDoc.RootElement.GetProperty("scene").GetArrayLength());
+        Assert.Equal(
+            2,
+            slicedDoc.RootElement
+                .GetProperty("targets")[0]
+                .GetProperty("occurrences")
+                .GetArrayLength()
+        );
     }
 
     [Fact]

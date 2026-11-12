@@ -203,14 +203,39 @@ public class MachineTranslationPrimitivesTests
     }
 
     [Fact]
-    public void Urgent_dialogue_bypasses_script_reservation_and_jumps_ahead_of_ui_backlog()
+    public void Active_script_reservation_blocks_urgent_dialogue_until_released_for_fallback()
     {
         var queue = new TranslationQueue();
         for (int i = 0; i < 6; i++)
             queue.Enqueue($"ui-{i}", "ui_misc", foreground: true);
+        for (int i = 0; i < 3; i++)
+            queue.Enqueue($"novel-{i}", "dialogue", TranslationPriority.Novel, () => false);
 
         Assert.True(queue.TryReserve("current-line", () => false));
         Assert.False(queue.Enqueue("current-line", "dialogue", foreground: true, () => false));
+        Assert.False(queue.Enqueue(
+            "current-line",
+            "dialogue",
+            TranslationPriority.Urgent,
+            () => false
+        ));
+        Assert.False(queue.EnqueueContextual(
+            "Canvas/NovelSelect/Button1/Text",
+            "current-line",
+            "ui_texts",
+            foreground: true
+        ));
+        Assert.False(queue.HasUrgentWork);
+
+        // Once Script releases its reservation on fallback, the displayed line promotes to Urgent
+        // and jumps ahead of both Novel preload items and generic UI backlog.
+        queue.ReleaseReservation("current-line");
+        Assert.True(queue.Enqueue(
+            "current-line",
+            "dialogue",
+            TranslationPriority.Novel,
+            () => false
+        ));
         Assert.True(queue.Enqueue(
             "current-line",
             "dialogue",
@@ -225,18 +250,19 @@ public class MachineTranslationPrimitivesTests
     }
 
     [Fact]
-    public void Script_reservation_leaves_urgent_dialogue_queued_while_reclaiming_non_urgent_pending()
+    public void Script_reservation_reclaims_any_non_inflight_pending_including_urgent()
     {
         var queue = new TranslationQueue();
         queue.Enqueue("urgent-line", "dialogue", TranslationPriority.Urgent, () => false);
         queue.Enqueue("preload-line", "dialogue", TranslationPriority.Novel, () => false);
 
-        Assert.False(queue.TryReserve("urgent-line", () => false, out var urgentStatus));
-        Assert.Equal(TranslationReservationStatus.AlreadyPending, urgentStatus);
-        Assert.True(queue.HasUrgentWork);
+        Assert.True(queue.TryReserve("urgent-line", () => false, out var urgentStatus));
+        Assert.Equal(TranslationReservationStatus.ReservedFromPending, urgentStatus);
+        Assert.False(queue.HasUrgentWork);
 
         Assert.True(queue.TryReserve("preload-line", () => false, out var preloadStatus));
         Assert.Equal(TranslationReservationStatus.ReservedFromPending, preloadStatus);
+        Assert.Equal(0, queue.Count);
     }
 
     [Fact]
@@ -385,6 +411,374 @@ public class MachineTranslationPrimitivesTests
         Assert.NotNull(committed);
         Assert.Equal("欢迎回来，<user>", committed!["おかえり、<user>"]);
         Assert.True(gate.HasAvailableSlot(1));
+    }
+
+    [Fact]
+    public async Task Execute_scene_plans_dispatches_chunks_concurrently_in_strict_script_order()
+    {
+        var gate = new RequestInFlightGate();
+        var queue = new TranslationQueue();
+        var coordinator = new ScriptAttemptCoordinator(gate, queue);
+
+        var rows = new List<IReadOnlyList<string>>();
+        var targets = new List<NovelScriptTranslationTarget>();
+        var reserved = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < 4; i++)
+        {
+            string line = new string((char)('あ' + i), 3) + "です";
+            rows.Add(["message", "A", line]);
+            targets.Add(new NovelScriptTranslationTarget(line, line));
+            Assert.True(queue.TryReserve(line, () => false));
+            reserved.Add(line);
+        }
+
+        NovelScenarioSnapshot scene = NovelScenarioCandidateCollector.Capture(rows, isComplete: true);
+        var plans = NovelScriptTranslationBatch.CreateBatches(
+            "hmr_concurrent",
+            scene,
+            targets,
+            maxTargetsPerBatch: 1
+        );
+        Assert.Equal(4, plans.Count);
+
+        using var scope = new TranslationReservationScope(queue, reserved);
+        var dispatchOrder = new List<int>();
+        var allInFlight = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var releaseResponses = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        int concurrentInFlight = 0;
+        var committed = new Dictionary<string, string>(StringComparer.Ordinal);
+        object sync = new();
+
+        Task<bool> runTask = coordinator.ExecuteScenePlansAsync(
+            plans,
+            scope,
+            maximumAttempts: 2,
+            maximumInFlight: static () => 4,
+            urgentPreemptGracePeriod: TimeSpan.FromSeconds(5),
+            isActive: static () => true,
+            sendPromptAsync: async (chunkIndex, _, _, _, onFirstDispatchReady, ct) =>
+            {
+                // Simulate a rate-limit or scheduling delay on chunk 1 before HTTP initiation;
+                // chunk 2 must still not initiate its HTTP send ahead of chunk 1.
+                if (chunkIndex == 1)
+                    await Task.Delay(50, ct);
+
+                Task<string> simulatedHttpTask = WaitForSimulatedHttpResponseAsync(
+                    chunkIndex,
+                    dispatchOrder,
+                    sync,
+                    () =>
+                    {
+                        if (Interlocked.Increment(ref concurrentInFlight) == 4)
+                            allInFlight.TrySetResult();
+                    },
+                    releaseResponses.Task,
+                    ct
+                );
+                onFirstDispatchReady();
+                return await simulatedHttpTask;
+            },
+            tryCommitTranslations: (_, _, _, chunkTranslations) =>
+            {
+                lock (sync)
+                {
+                    foreach (var pair in chunkTranslations)
+                        committed[pair.Key] = pair.Value;
+                }
+                return true;
+            },
+            onRetryScheduled: static (_, _, _, _, _) => 0,
+            onChunkFallback: static (_, _, _, _, _) =>
+                throw new InvalidOperationException("No fallback expected")
+        );
+
+        // All 4 chunks must be concurrently awaiting responses before any response completes,
+        // and actual HTTP initiation order must remain 1 -> 2 -> 3 -> 4 despite chunk 1's pre-send delay.
+        await allInFlight.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        lock (sync)
+            Assert.Equal([1, 2, 3, 4], dispatchOrder);
+
+        releaseResponses.TrySetResult();
+        Assert.True(await runTask.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Equal(4, committed.Count);
+        Assert.True(gate.HasAvailableSlot(1));
+        foreach (string line in reserved)
+            Assert.True(queue.TryReserve(line, () => false));
+
+        static async Task<string> WaitForSimulatedHttpResponseAsync(
+            int chunkIndex,
+            List<int> order,
+            object orderLock,
+            Action onSent,
+            Task barrier,
+            CancellationToken ct
+        )
+        {
+            lock (orderLock)
+                order.Add(chunkIndex);
+            onSent();
+            await barrier.WaitAsync(ct);
+            return $"{{\"version\":1,\"translations\":[{{\"id\":\"t0000\",\"text\":\"译文{chunkIndex}\"}}]}}";
+        }
+    }
+
+    [Fact]
+    public async Task Execute_scene_plans_aborts_unstarted_chunks_when_an_earlier_chunk_hits_transport_failure()
+    {
+        var gate = new RequestInFlightGate();
+        var queue = new TranslationQueue();
+        var coordinator = new ScriptAttemptCoordinator(gate, queue);
+
+        var rows = new List<IReadOnlyList<string>>();
+        var targets = new List<NovelScriptTranslationTarget>();
+        var reserved = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < 3; i++)
+        {
+            string line = new string((char)('か' + i), 3) + "です";
+            rows.Add(["message", "A", line]);
+            targets.Add(new NovelScriptTranslationTarget(line, line));
+            Assert.True(queue.TryReserve(line, () => false));
+            reserved.Add(line);
+        }
+
+        NovelScenarioSnapshot scene = NovelScenarioCandidateCollector.Capture(rows, isComplete: true);
+        var plans = NovelScriptTranslationBatch.CreateBatches(
+            "hmr_abort_rest",
+            scene,
+            targets,
+            maxTargetsPerBatch: 1
+        );
+        using var scope = new TranslationReservationScope(queue, reserved);
+        var fallbacks = new List<(int Chunk, string Reason, int Attempts)>();
+        int networkCalls = 0;
+        object sync = new();
+
+        bool succeeded = await coordinator.ExecuteScenePlansAsync(
+            plans,
+            scope,
+            maximumAttempts: 1,
+            maximumInFlight: static () => 1,
+            urgentPreemptGracePeriod: TimeSpan.FromSeconds(3),
+            isActive: static () => true,
+            sendPromptAsync: async (_, _, _, _, onFirstDispatchReady, _) =>
+            {
+                Interlocked.Increment(ref networkCalls);
+                onFirstDispatchReady();
+                // Allow chunk 2 to reach its slot wait while chunk 1 still holds the sole slot;
+                // terminal failure must cancel unstarted chunks before releasing the slot.
+                await Task.Delay(30);
+                throw new HttpRequestException("endpoint unreachable");
+            },
+            tryCommitTranslations: static (_, _, _, _) => true,
+            onRetryScheduled: static (_, _, _, _, _) => 0,
+            onChunkFallback: (chunkIndex, _, fallbackCandidates, reason, attempts) =>
+            {
+                lock (sync)
+                    fallbacks.Add((chunkIndex, reason, attempts));
+                foreach (string candidate in fallbackCandidates)
+                    Assert.True(queue.Enqueue(
+                        candidate,
+                        "dialogue",
+                        TranslationPriority.Novel,
+                        () => false
+                    ));
+            }
+        );
+
+        Assert.False(succeeded);
+        Assert.Equal(1, networkCalls);
+        lock (sync)
+        {
+            Assert.Equal(3, fallbacks.Count);
+            Assert.Contains((1, "request-exception", 1), fallbacks);
+            Assert.Contains((2, "upstream-chunk-request-exception", 0), fallbacks);
+            Assert.Contains((3, "upstream-chunk-request-exception", 0), fallbacks);
+        }
+        Assert.Equal(3, queue.Count);
+    }
+
+    [Fact]
+    public void Persistence_keeps_script_translation_authoritative_over_sentence_in_memory_and_on_disk()
+    {
+        string tempDir = Path.Combine(
+            Path.GetTempPath(),
+            "abyssmod-persist-" + Guid.NewGuid().ToString("N")
+        );
+        try
+        {
+            string dialoguePath = Path.Combine(tempDir, "dialogue", "zh_Hans.json");
+            object syncRoot = new();
+            var cache = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(
+                StringComparer.Ordinal
+            );
+
+            // Order 1: Sentence completes first, then Script completes -> Script overwrites both memory and disk.
+            Assert.True(MachineTranslationPersistence.TryPersistSentence(
+                syncRoot,
+                dialoguePath,
+                cache,
+                "ファリスの声",
+                "法里斯的声音",
+                out bool firstSentencePersisted
+            ));
+            Assert.True(firstSentencePersisted);
+            Assert.Equal("法里斯的声音", cache["ファリスの声"]);
+
+            Assert.True(MachineTranslationPersistence.TryPersistScript(
+                syncRoot,
+                dialoguePath,
+                cache,
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["ファリスの声"] = "法莉丝的声音",
+                    ["二行目"] = "整幕第二行",
+                }
+            ));
+            Assert.Equal("法莉丝的声音", cache["ファリスの声"]);
+            Assert.Equal("整幕第二行", cache["二行目"]);
+
+            // Order 2: Script already committed, then an in-flight Sentence request returns late ->
+            // Sentence must NOT overwrite either memory or disk.
+            Assert.True(MachineTranslationPersistence.TryPersistSentence(
+                syncRoot,
+                dialoguePath,
+                cache,
+                "二行目",
+                "逐句覆盖失败",
+                out bool lateSentencePersisted
+            ));
+            Assert.False(lateSentencePersisted);
+            Assert.Equal("整幕第二行", cache["二行目"]);
+
+            var onDisk = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(
+                File.ReadAllText(dialoguePath)
+            )!;
+            Assert.Equal("法莉丝的声音", onDisk["ファリスの声"]);
+            Assert.Equal("整幕第二行", onDisk["二行目"]);
+
+            // Order 3 (monitor-contention race): cache is initially empty for "競合行".
+            // Sentence thread starts while syncRoot is held; if ContainsKey lived outside the lock,
+            // it would pass the check before blocking and clobber the Script write upon release.
+            bool sentencePersistedUnderContention = true;
+            bool sentenceSucceeded = false;
+            using var enteringSentence = new ManualResetEventSlim(false);
+            var sentenceThread = new Thread(() =>
+            {
+                enteringSentence.Set();
+                sentenceSucceeded = MachineTranslationPersistence.TryPersistSentence(
+                    syncRoot,
+                    dialoguePath,
+                    cache,
+                    "競合行",
+                    "逐句竞争败者",
+                    out sentencePersistedUnderContention
+                );
+            })
+            {
+                IsBackground = true,
+            };
+
+            lock (syncRoot)
+            {
+                sentenceThread.Start();
+                Assert.True(enteringSentence.Wait(TimeSpan.FromSeconds(2)));
+                Assert.True(SpinWait.SpinUntil(
+                    () => (sentenceThread.ThreadState & ThreadState.WaitSleepJoin) != 0,
+                    TimeSpan.FromSeconds(2)
+                ));
+
+                Assert.True(MachineTranslationPersistence.TryPersistScript(
+                    syncRoot,
+                    dialoguePath,
+                    cache,
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["競合行"] = "整幕竞争胜者",
+                    }
+                ));
+            }
+
+            Assert.True(sentenceThread.Join(TimeSpan.FromSeconds(2)));
+            Assert.True(sentenceSucceeded);
+            Assert.False(sentencePersistedUnderContention);
+            Assert.Equal("整幕竞争胜者", cache["競合行"]);
+
+            var contendedDisk = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(
+                File.ReadAllText(dialoguePath)
+            )!;
+            Assert.Equal("整幕竞争胜者", contendedDisk["競合行"]);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Concurrent_script_chunks_preempt_only_the_latest_chunk_for_unreserved_urgent_work()
+    {
+        var gate = new RequestInFlightGate();
+        var queue = new TranslationQueue();
+        var coordinator = new ScriptAttemptCoordinator(gate, queue);
+
+        long seq1 = coordinator.NextSequence();
+        long seq2 = coordinator.NextSequence();
+        var bothRunning = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var finishChunk1 = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        int started = 0;
+
+        var chunk1 = coordinator.RunAttemptAsync(
+            maximumInFlight: static () => 2,
+            urgentPreemptGracePeriod: TimeSpan.FromMilliseconds(40),
+            isActive: static () => true,
+            executeAsync: async ct =>
+            {
+                if (Interlocked.Increment(ref started) == 2)
+                    bothRunning.TrySetResult();
+                await finishChunk1.Task.WaitAsync(ct);
+                return "chunk-1-ok";
+            },
+            sequence: seq1
+        );
+        var chunk2 = coordinator.RunAttemptAsync(
+            maximumInFlight: static () => 2,
+            urgentPreemptGracePeriod: TimeSpan.FromMilliseconds(40),
+            isActive: static () => true,
+            executeAsync: async ct =>
+            {
+                if (Interlocked.Increment(ref started) == 2)
+                    bothRunning.TrySetResult();
+                await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                return "chunk-2-never";
+            },
+            sequence: seq2
+        );
+
+        await bothRunning.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(queue.Enqueue("novel-title", "titles", TranslationPriority.Urgent, () => false));
+
+        var outcome2 = await chunk2.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(outcome2.Executed);
+        Assert.True(outcome2.PreemptedByUrgent);
+
+        // Dequeue the urgent item so contention clears; chunk 1 must finish unpreempted.
+        Assert.True(queue.TryDequeue(out var urgentJob));
+        queue.CompleteSuccess(urgentJob);
+        finishChunk1.TrySetResult();
+
+        var outcome1 = await chunk1.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(outcome1.Executed);
+        Assert.False(outcome1.PreemptedByUrgent);
+        Assert.Equal("chunk-1-ok", outcome1.Result);
     }
 
     private sealed class StalledBodyHttpHandler : HttpMessageHandler

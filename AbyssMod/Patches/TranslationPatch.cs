@@ -29,8 +29,18 @@ public static class TranslationPatch
     private static NovelText _staticMessageText;
     private static StaticNovelMessageState _staticMessageState;
     private static string _machineTranslationSource;
-    private static string _lastRefreshedMachineTranslationSource;
+    private static string _displayedMachineTranslation;
     private static bool _refreshingMessage;
+    private static bool _refreshingOverlay;
+    private static NovelModelSelect _selectModel;
+    private static int _nextChoiceSlot;
+    private static readonly NovelOverlayTracker<int> _choiceTracker = new();
+    private static readonly System.Collections.Generic.List<(NovelModelDotBalloon Model, CommandDotMessageData Data)> _activeBalloons = new();
+    private static readonly NovelOverlayTracker<NovelModelDotBalloon> _balloonTracker =
+        new(System.Collections.Generic.ReferenceEqualityComparer.Instance);
+    private static NovelModelMessageText _centerMessageModel;
+    private static CommandMessageTextData _centerMessageData;
+    private static readonly NovelOverlayTracker<int> _centerTracker = new();
     private static string NovelId
     {
         get => _novelController?._common?.ScriptId ?? string.Empty;
@@ -43,6 +53,7 @@ public static class TranslationPatch
         _novelController = __instance;
         ClearStaticMessage();
         ClearMachineTranslationMessage();
+        ClearNovelOverlays();
     }
 
     public static bool TryGetCurrentNovel(
@@ -251,7 +262,12 @@ public static class TranslationPatch
         // resolve the MT cache before the game creates the individual letter TMP objects.
         string original = message;
         string source = TextTranslator.Process(TextClassifier.Dialogue, original);
-        string resolved = string.Equals(original, source, System.StringComparison.Ordinal)
+        bool usedMachineTranslationPath = string.Equals(
+            original,
+            source,
+            System.StringComparison.Ordinal
+        );
+        string resolved = usedMachineTranslationPath
             ? ResolveMachineTranslation(source)
             : source;
         if (parentWindow != null
@@ -266,13 +282,14 @@ public static class TranslationPatch
             );
         }
 
-        if (NovelMessageRefreshPolicy.ShouldTrackRefreshCandidate(
+        if (usedMachineTranslationPath
+            && NovelMessageRefreshPolicy.ShouldTrackRefreshCandidate(
                 translationEnabled: Config.Translation.Value,
                 belongsToCurrentMessage: parentWindow != null,
                 source: source,
                 displayed: resolved)
             && TextTranslator.HasKana(source))
-            TrackMachineTranslationMessage(parentWindow, __instance, source);
+            TrackMachineTranslationMessage(parentWindow, __instance, source, displayed: resolved);
         message = NovelTextTranslation.ExpandUserPlaceholder(resolved, GetDisplayUserName());
     }
 
@@ -292,6 +309,7 @@ public static class TranslationPatch
     {
         RefreshStaticMessage();
         RefreshMachineTranslationMessage();
+        RefreshNovelOverlays();
     }
 
     private static void RefreshStaticMessage()
@@ -319,6 +337,12 @@ public static class TranslationPatch
             if (!_staticMessageState.TrySelect(Config.Translation.Value, out string message))
                 return;
 
+            if (string.Equals(
+                    _machineTranslationSource,
+                    _staticMessageState.Source,
+                    System.StringComparison.Ordinal
+                ))
+                _displayedMachineTranslation = message;
             if (Config.Translation.Value)
                 message = NovelTextTranslation.ExpandUserPlaceholder(message, GetDisplayUserName());
 
@@ -341,22 +365,25 @@ public static class TranslationPatch
         try
         {
             if (!MachineTranslator.TryGetCachedTranslation(_machineTranslationSource, out var translated))
+            {
+                ResolveMachineTranslation(_machineTranslationSource);
                 return;
+            }
 
             bool shouldRefresh = NovelMessageRefreshPolicy.ShouldRefresh(
                 translationEnabled: Config.Translation.Value,
                 typewriterFinished: !_messageWindow._isPlay,
                 source: _machineTranslationSource,
-                lastRefreshedSource: _lastRefreshedMachineTranslationSource,
+                displayed: _displayedMachineTranslation,
                 translated: translated
             );
             if (!shouldRefresh)
                 return;
 
+            _displayedMachineTranslation = translated;
             _staticMessageState?.SetDisplayedTranslation(translated);
             translated = NovelTextTranslation.ExpandUserPlaceholder(translated, GetDisplayUserName());
             ReplayMessage(_messageWindow, _messageText, translated);
-            _lastRefreshedMachineTranslationSource = _machineTranslationSource;
         }
         catch (System.Exception e)
         {
@@ -404,21 +431,33 @@ public static class TranslationPatch
             return;
         }
 
-        string resolved = ResolveMachineTranslation(source);
-        if (!string.Equals(source, resolved, System.StringComparison.Ordinal))
+        if (MachineTranslator.TryGetCachedTranslation(source, out _))
         {
-            TrackMachineTranslationMessage(_staticMessageWindow, _staticMessageText, source);
+            TrackMachineTranslationMessage(
+                _staticMessageWindow,
+                _staticMessageText,
+                source,
+                displayed: _displayedMachineTranslation ?? source
+            );
             if (_staticMessageWindow._isPlay)
                 return;
         }
         else if (TextTranslator.HasKana(source))
-            TrackMachineTranslationMessage(_staticMessageWindow, _staticMessageText, source);
+        {
+            TrackMachineTranslationMessage(
+                _staticMessageWindow,
+                _staticMessageText,
+                source,
+                displayed: _displayedMachineTranslation ?? source
+            );
+        }
     }
 
     private static void TrackMachineTranslationMessage(
         NovelViewMessageWindow messageWindow,
         NovelText messageText,
-        string source
+        string source,
+        string displayed
     )
     {
         if (ReferenceEquals(_messageWindow, messageWindow)
@@ -429,7 +468,7 @@ public static class TranslationPatch
         _messageWindow = messageWindow;
         _messageText = messageText;
         _machineTranslationSource = source;
-        _lastRefreshedMachineTranslationSource = null;
+        _displayedMachineTranslation = displayed;
     }
 
     private static void ClearStaticMessage()
@@ -445,7 +484,7 @@ public static class TranslationPatch
         _messageWindow = null;
         _messageText = null;
         _machineTranslationSource = null;
-        _lastRefreshedMachineTranslationSource = null;
+        _displayedMachineTranslation = null;
     }
 
     private static void ReplayMessage(
@@ -535,16 +574,61 @@ public static class TranslationPatch
 
     [HarmonyPrefix]
     [HarmonyPatch(typeof(NovelModelDotBalloon), nameof(NovelModelDotBalloon.StartBalloonMessage))]
-    public static void SetBalloon(CommandDotMessageData messageData)
+    public static void SetBalloon(
+        NovelModelDotBalloon __instance,
+        CommandDotMessageData messageData
+    )
     {
-        messageData.Message = ResolveImmediateNovelText(messageData.Message);
+        if (__instance != null)
+        {
+            _balloonTracker.Remove(__instance);
+            _activeBalloons.RemoveAll(item => item.Model == null || ReferenceEquals(item.Model, __instance));
+        }
+
+        if (messageData == null || string.IsNullOrEmpty(messageData.Message))
+            return;
+
+        string source = messageData.Message;
+        string unexpanded = ResolveUnexpandedNovelText(source);
+        messageData.Message = ExpandUserPlaceholder(unexpanded, GetDisplayUserName());
+        if (__instance != null)
+        {
+            bool track = TextTranslator.HasKana(source);
+            _balloonTracker.Record(__instance, source, unexpanded, track);
+            if (track)
+                _activeBalloons.Add((__instance, messageData));
+        }
     }
 
     [HarmonyPrefix]
     [HarmonyPatch(typeof(NovelModelSelect), nameof(NovelModelSelect.SetSelect))]
-    public static void TranslateSelections(ref string __1)
+    public static void TranslateSelections(NovelModelSelect __instance, ref string __1)
     {
-        __1 = ResolveImmediateNovelText(__1);
+        if (__instance != null
+            && (!ReferenceEquals(_selectModel, __instance)
+                || __instance._distSelect == null
+                || __instance._distSelect.Count == 0))
+        {
+            _selectModel = __instance;
+            _nextChoiceSlot = 0;
+            _choiceTracker.Clear();
+        }
+
+        int slot = __instance?._distSelect != null
+            ? __instance._distSelect.Count
+            : _nextChoiceSlot;
+        _nextChoiceSlot = slot + 1;
+
+        if (string.IsNullOrEmpty(__1))
+        {
+            _choiceTracker.Record(slot, __1, __1, trackForRefresh: false);
+            return;
+        }
+
+        string source = __1;
+        string unexpanded = ResolveUnexpandedNovelText(source);
+        __1 = ExpandUserPlaceholder(unexpanded, GetDisplayUserName());
+        _choiceTracker.Record(slot, source, unexpanded, TextTranslator.HasKana(source));
     }
 
     [HarmonyPrefix]
@@ -561,10 +645,31 @@ public static class TranslationPatch
 
     [HarmonyPrefix]
     [HarmonyPatch(typeof(NovelModelMessageText), nameof(NovelModelMessageText.SetMessage))]
-    public static void TranslateCenterText(CommandMessageTextData data)
+    public static void TranslateCenterText(
+        NovelModelMessageText __instance,
+        CommandMessageTextData data
+    )
     {
-        data.Message = RestoreUserPlaceholder(data.Message);
-        data.Message = ResolveImmediateNovelText(data.Message);
+        if (_refreshingOverlay)
+            return;
+
+        _centerMessageModel = __instance;
+        _centerMessageData = data;
+        _centerTracker.Clear();
+        if (data == null)
+            return;
+
+        string source = RestoreUserPlaceholder(data.Message);
+        if (string.IsNullOrEmpty(source))
+        {
+            data.Message = source;
+            return;
+        }
+
+        string unexpanded = ResolveUnexpandedNovelText(source);
+        data.Message = ExpandUserPlaceholder(unexpanded, GetDisplayUserName());
+        if (__instance != null)
+            _centerTracker.Record(0, source, unexpanded, TextTranslator.HasKana(source));
     }
 
     [HarmonyPostfix]
@@ -634,26 +739,209 @@ public static class TranslationPatch
         return NovelTextTranslation.ExpandUserPlaceholder(value, displayName);
     }
 
-    private static string ResolveImmediateNovelText(string message)
+    private static string ResolveImmediateNovelText(string message) =>
+        ExpandUserPlaceholder(ResolveUnexpandedNovelText(message), GetDisplayUserName());
+
+    private static string ResolveUnexpandedNovelText(string message)
     {
         if (string.IsNullOrEmpty(message))
             return message;
 
         if (TryGetCurrentNovel(out var translation)
-            && NovelTextTranslation.TryTranslate(
-                translation,
-                message,
-                GetDisplayUserName(),
-                out string translated
-            ))
-            return translated;
+            && translation != null
+            && translation.TryGetValue(message, out string staticTranslated)
+            && !string.IsNullOrEmpty(staticTranslated))
+            return staticTranslated;
 
         string source = TextTranslator.Process(TextClassifier.Dialogue, message);
-        if (!string.Equals(message, source, System.StringComparison.Ordinal))
-            return ExpandUserPlaceholder(source, GetDisplayUserName());
+        return !string.Equals(message, source, System.StringComparison.Ordinal)
+            ? source
+            : ResolveMachineTranslation(source);
+    }
 
-        string resolved = ResolveMachineTranslation(source);
-        return ExpandUserPlaceholder(resolved, GetDisplayUserName());
+    private static bool TryGetCachedNovelOverlayTranslation(string source, out string translated)
+    {
+        translated = null;
+        if (string.IsNullOrEmpty(source))
+            return false;
+
+        if (TryGetCurrentNovel(out var staticTable)
+            && staticTable != null
+            && staticTable.TryGetValue(source, out string staticValue)
+            && !string.IsNullOrEmpty(staticValue))
+        {
+            translated = staticValue;
+            return true;
+        }
+
+        string known = TextTranslator.TranslateKnown(TextClassifier.Dialogue, source);
+        if (!string.Equals(source, known, System.StringComparison.Ordinal))
+        {
+            translated = known;
+            return true;
+        }
+
+        return MachineTranslator.TryGetCachedTranslation(source, out translated);
+    }
+
+    private static void RefreshNovelOverlays()
+    {
+        if (!Config.Translation.Value)
+            return;
+
+        RefreshNovelChoices();
+
+        for (int i = _activeBalloons.Count - 1; i >= 0; i--)
+        {
+            var (model, data) = _activeBalloons[i];
+            try
+            {
+                var wrapper = model?.DotNovelBalloon;
+                if (model == null
+                    || !model.IsUse
+                    || wrapper == null
+                    || !wrapper.IsUse
+                    || !_balloonTracker.TryGetSource(model, out string source))
+                {
+                    if (model != null)
+                        _balloonTracker.Remove(model);
+                    _activeBalloons.RemoveAt(i);
+                    continue;
+                }
+
+                if (!TryGetCachedNovelOverlayTranslation(source, out string translated))
+                {
+                    ResolveMachineTranslation(source);
+                    continue;
+                }
+
+                var inner = wrapper._balloon;
+                if (inner == null
+                    || !_balloonTracker.TryRefresh(
+                        model,
+                        Config.Translation.Value,
+                        wrapper.IsEndMessage,
+                        translated,
+                        out string updated
+                    ))
+                    continue;
+
+                string expanded = ExpandUserPlaceholder(updated, GetDisplayUserName());
+                inner.SetInitMessage(expanded, data.WindowType, data.FontType);
+                inner.AllLetter();
+                inner.SetBalloonSize();
+            }
+            catch (System.Exception e)
+            {
+                Logger.Warn($"RefreshNovelOverlays (balloon) failed: {e.Message}");
+                if (model != null)
+                    _balloonTracker.Remove(model);
+                _activeBalloons.RemoveAt(i);
+            }
+        }
+
+        if (_centerMessageModel == null
+            || _centerMessageData == null
+            || !_centerTracker.TryGetSource(0, out string centerSource))
+            return;
+
+        try
+        {
+            var view = _centerMessageModel._messageTextView;
+            var component = view?._messageTextComponent;
+            if (!_centerMessageModel.IsShow || component == null || !component.IsUse)
+                return;
+
+            if (!TryGetCachedNovelOverlayTranslation(centerSource, out string translated))
+            {
+                ResolveMachineTranslation(centerSource);
+                return;
+            }
+
+            if (!_centerTracker.TryRefresh(
+                    0,
+                    Config.Translation.Value,
+                    component.IsEndMessage,
+                    translated,
+                    out string updatedCenter
+                ))
+                return;
+
+            _centerMessageData.Message = ExpandUserPlaceholder(updatedCenter, GetDisplayUserName());
+            _refreshingOverlay = true;
+            try
+            {
+                component.ResetText();
+                component.SetMessageText(component.commonModel, _centerMessageData);
+                component.AllLetter();
+            }
+            finally
+            {
+                _refreshingOverlay = false;
+            }
+        }
+        catch (System.Exception e)
+        {
+            Logger.Warn($"RefreshNovelOverlays (center) failed: {e.Message}");
+        }
+    }
+
+    private static void RefreshNovelChoices()
+    {
+        if (_selectModel == null || _choiceTracker.Count == 0)
+            return;
+
+        try
+        {
+            if (!_selectModel.IsSelectWait)
+                return;
+
+            var buttons = _selectModel._selectComponent?._selectListButtonComponents;
+            if (buttons == null)
+                return;
+
+            int count = buttons.Count;
+            for (int slot = 0; slot < count; slot++)
+            {
+                if (!_choiceTracker.TryGetSource(slot, out string source))
+                    continue;
+
+                if (!TryGetCachedNovelOverlayTranslation(source, out string translated))
+                {
+                    ResolveMachineTranslation(source);
+                    continue;
+                }
+
+                var button = buttons[slot];
+                if (button?._buttonText == null
+                    || !_choiceTracker.TryRefresh(
+                        slot,
+                        Config.Translation.Value,
+                        readyToDisplay: true,
+                        translated,
+                        out string updated
+                    ))
+                    continue;
+
+                button.SetButtonText(ExpandUserPlaceholder(updated, GetDisplayUserName()));
+            }
+        }
+        catch (System.Exception e)
+        {
+            Logger.Warn($"RefreshNovelChoices failed: {e.Message}");
+        }
+    }
+
+    private static void ClearNovelOverlays()
+    {
+        _selectModel = null;
+        _nextChoiceSlot = 0;
+        _choiceTracker.Clear();
+        _activeBalloons.Clear();
+        _balloonTracker.Clear();
+        _centerMessageModel = null;
+        _centerMessageData = null;
+        _centerTracker.Clear();
     }
 
 
