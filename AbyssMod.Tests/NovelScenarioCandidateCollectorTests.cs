@@ -438,4 +438,44 @@ public class NovelScenarioCandidateCollectorTests
         Assert.Equal(0, knownHits);
         Assert.Equal(["な、何よ？", "二幕目の台詞"], unresolved);
     }
+
+    [Fact]
+    public void Script_protocol_keeps_valid_entries_when_one_entry_drops_a_token()
+    {
+        NovelScenarioSnapshot scene = NovelScenarioCandidateCollector.Capture(
+            [
+                ["message", "A", "こんにちは"],
+                ["message", "A", "おかえり、<user>"],
+                ["message", "A", "さようなら"],
+            ],
+            isComplete: true
+        );
+        var batch = new NovelScriptTranslationBatch(
+            "scene",
+            scene,
+            [
+                new NovelScriptTranslationTarget("こんにちは", "こんにちは"),
+                new NovelScriptTranslationTarget("おかえり、<user>", "おかえり、<user>"),
+                new NovelScriptTranslationTarget("さようなら", "さようなら"),
+            ]
+        );
+
+        const string response = """
+            {
+              "version": 1,
+              "translations": [
+                { "id": "t0000", "text": "你好" },
+                { "id": "t0001", "text": "欢迎回来" },
+                { "id": "t0002", "text": "再见" }
+              ]
+            }
+            """;
+
+        Assert.True(batch.TryParseResponse(response, out var translations, out string reason));
+        Assert.Equal("ok", reason);
+        Assert.Equal(2, translations.Count);
+        Assert.Equal("你好", translations["こんにちは"]);
+        Assert.Equal("再见", translations["さようなら"]);
+        Assert.False(translations.ContainsKey("おかえり、<user>"));
+    }
 }

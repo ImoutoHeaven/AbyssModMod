@@ -34,8 +34,8 @@ public static class MachineTranslator
     private static string _pendingPath;      // translations/other/<lang>.pending.json
     private static string _language;
 
-    private static readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(30) };
-    private static readonly HttpClient _scriptHttp = new() { Timeout = TimeSpan.FromSeconds(120) };
+    private static readonly HttpClient _http = new() { Timeout = Timeout.InfiniteTimeSpan };
+    private static readonly HttpClient _scriptHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
 
     /// <summary>模板（已数字占位）-> 译文模板。内存单一查找字典。</summary>
     private static readonly ConcurrentDictionary<string, string> _cache = new();
@@ -77,12 +77,8 @@ public static class MachineTranslator
         _otherDir    = otherDir;
         _language    = language;
 
-        try
-        {
-            _http.Timeout = TimeSpan.FromSeconds(Math.Max(5, Config.MTTimeout.Value));
-            _scriptHttp.Timeout = TimeSpan.FromSeconds(Math.Max(120, Config.MTTimeout.Value));
-        }
-        catch { }
+        // Per-request linked CancellationTokenSources read Config.MTTimeout dynamically so
+        // runtime config reloads apply immediately without mutating active HttpClient instances.
 
         Directory.CreateDirectory(otherDir);
         _pendingPath = Path.Combine(otherDir, $"{language}.pending.json");
@@ -1387,7 +1383,7 @@ public static class MachineTranslator
     )
     {
         string engine = (Config.MTEngine.Value ?? "openai").Trim().ToLowerInvariant();
-        int maxTokens = Math.Min(8192, Math.Max(1024, targetCount * 192));
+        int maxTokens = Math.Min(8192, Math.Max(4096, targetCount * 256));
         return engine switch
         {
             "claude" => await TranslateClaude(
@@ -1453,16 +1449,15 @@ public static class MachineTranslator
         req.Headers.Add("x-api-key", apiKey);
         req.Headers.Add("anthropic-version", "2023-06-01");
 
-        var (statusCode, isSuccess, json) = await MachineTranslationHttp.SendAndReadBodyAsync(
-            httpClient ?? _http,
+        var client = httpClient ?? _http;
+        var json = await MachineTranslationHttp.SendAndRequireSuccessAsync(
+            client,
             req,
-            cancellationToken
+            ResolveManagedClientTimeout(client),
+            errorPrefix: "Claude API",
+            includeBodySnippetOnError: true,
+            cancellationToken: cancellationToken
         );
-        if (!isSuccess)
-        {
-            Logger.Warn($"Claude API {statusCode}: {json[..Math.Min(200, json.Length)]}");
-            return null;
-        }
         using var doc = JsonDocument.Parse(json);
         // Claude 响应格式：{"content": [{"type": "text", "text": "..."}], ...}
         var content = doc.RootElement
@@ -1555,17 +1550,32 @@ public static class MachineTranslator
         if (!string.IsNullOrEmpty(apiKey))
             req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
 
-        var (statusCode, isSuccess, responseBody) = await MachineTranslationHttp.SendAndReadBodyAsync(
-            httpClient ?? _http,
+        var client = httpClient ?? _http;
+        return await MachineTranslationHttp.SendAndRequireSuccessAsync(
+            client,
             req,
-            cancellationToken
+            ResolveManagedClientTimeout(client),
+            cancellationToken: cancellationToken
         );
-        if (!isSuccess)
-        {
-            Logger.Warn($"MT endpoint returned {statusCode}");
+    }
+
+    private static TimeSpan? ResolveManagedClientTimeout(HttpClient client)
+    {
+        if (!ReferenceEquals(client, _http) && !ReferenceEquals(client, _scriptHttp))
             return null;
+
+        int configuredSeconds = 90;
+        try
+        {
+            if (Config.MTTimeout != null)
+                configuredSeconds = Config.MTTimeout.Value;
         }
-        return responseBody;
+        catch { }
+
+        return MachineTranslationHttp.ResolveRequestTimeout(
+            ReferenceEquals(client, _scriptHttp),
+            configuredSeconds
+        );
     }
 
     private static string Clean(string s)

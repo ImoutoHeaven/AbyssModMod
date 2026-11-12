@@ -781,6 +781,356 @@ public class MachineTranslationPrimitivesTests
         Assert.Equal("chunk-1-ok", outcome1.Result);
     }
 
+    [Fact]
+    public async Task Partial_entry_drop_commits_valid_lines_and_falls_back_only_dropped_candidates()
+    {
+        var gate = new RequestInFlightGate();
+        var queue = new TranslationQueue();
+        var coordinator = new ScriptAttemptCoordinator(gate, queue);
+
+        IReadOnlyList<string>[] rows =
+        [
+            ["message", "A", "こんにちは"],
+            ["message", "A", "おかえり、<user>"],
+        ];
+        var targets = new[]
+        {
+            new NovelScriptTranslationTarget("こんにちは", "こんにちは"),
+            new NovelScriptTranslationTarget("おかえり、<user>", "おかえり、<user>"),
+        };
+        foreach (var target in targets)
+            Assert.True(queue.TryReserve(target.Template, static () => false));
+
+        NovelScenarioSnapshot scene = NovelScenarioCandidateCollector.Capture(rows, isComplete: true);
+        var plans = NovelScriptTranslationBatch.CreateBatches("hmr_partial", scene, targets);
+        using var scope = new TranslationReservationScope(queue, plans[0].ReservedTemplates);
+
+        Dictionary<string, string>? committed = null;
+        IReadOnlyList<string>? fallbackCandidates = null;
+        string? fallbackReason = null;
+
+        bool allSucceeded = await coordinator.ExecuteScenePlansAsync(
+            plans,
+            scope,
+            maximumAttempts: 2,
+            maximumInFlight: static () => 1,
+            urgentPreemptGracePeriod: TimeSpan.FromSeconds(3),
+            isActive: static () => true,
+            sendPromptAsync: static (_, _, _, _, onFirstDispatchReady, _) =>
+            {
+                onFirstDispatchReady();
+                return Task.FromResult(
+                    """{"version":1,"translations":[{"id":"t0000","text":"你好"},{"id":"t0001","text":"丢了占位符"}]}"""
+                );
+            },
+            tryCommitTranslations: (_, _, _, chunkTranslations) =>
+            {
+                committed = chunkTranslations;
+                return true;
+            },
+            onRetryScheduled: static (_, _, _, _, _) => 0,
+            onChunkFallback: (_, _, candidates, reason, _) =>
+            {
+                fallbackCandidates = candidates;
+                fallbackReason = reason;
+                foreach (string candidate in candidates)
+                    Assert.True(queue.Enqueue(candidate, "dialogue", TranslationPriority.Novel, static () => false));
+            }
+        );
+
+        Assert.False(allSucceeded);
+        Assert.NotNull(committed);
+        Assert.Equal("你好", committed!["こんにちは"]);
+        Assert.Equal("partial-entry-drop", fallbackReason);
+        Assert.Equal(["おかえり、<user>"], fallbackCandidates);
+    }
+
+    [Fact]
+    public async Task Envelope_json_exception_does_not_abort_unstarted_downstream_chunks()
+    {
+        var gate = new RequestInFlightGate();
+        var queue = new TranslationQueue();
+        var coordinator = new ScriptAttemptCoordinator(gate, queue);
+
+        IReadOnlyList<string>[] rows =
+        [
+            ["message", "A", "あいうです"],
+            ["message", "B", "かきくです"],
+        ];
+        var targets = new[]
+        {
+            new NovelScriptTranslationTarget("あいうです", "あいうです"),
+            new NovelScriptTranslationTarget("かきくです", "かきくです"),
+        };
+        foreach (var target in targets)
+            Assert.True(queue.TryReserve(target.Template, static () => false));
+
+        NovelScenarioSnapshot scene = NovelScenarioCandidateCollector.Capture(rows, isComplete: true);
+        var plans = NovelScriptTranslationBatch.CreateBatches("hmr_envelope", scene, targets, maxTargetsPerBatch: 1);
+        using var scope = new TranslationReservationScope(queue, ["あいうです", "かきくです"]);
+
+        var committed = new Dictionary<string, string>(StringComparer.Ordinal);
+        var fallbacks = new List<(int Chunk, string Reason)>();
+        object sync = new();
+
+        bool allSucceeded = await coordinator.ExecuteScenePlansAsync(
+            plans,
+            scope,
+            maximumAttempts: 1,
+            maximumInFlight: static () => 1,
+            urgentPreemptGracePeriod: TimeSpan.FromSeconds(3),
+            isActive: static () => true,
+            sendPromptAsync: (chunkIndex, _, _, _, onFirstDispatchReady, _) =>
+            {
+                onFirstDispatchReady();
+                if (chunkIndex == 1)
+                    throw new System.Text.Json.JsonException("Chat completion did not finish normally.");
+
+                return Task.FromResult("""{"version":1,"translations":[{"id":"t0000","text":"第二段成功"}]}""");
+            },
+            tryCommitTranslations: (_, _, _, chunkTranslations) =>
+            {
+                lock (sync)
+                {
+                    foreach (var pair in chunkTranslations)
+                        committed[pair.Key] = pair.Value;
+                }
+                return true;
+            },
+            onRetryScheduled: static (_, _, _, _, _) => 0,
+            onChunkFallback: (chunkIndex, _, _, reason, _) =>
+            {
+                lock (sync)
+                    fallbacks.Add((chunkIndex, reason));
+            }
+        );
+
+        Assert.False(allSucceeded);
+        lock (sync)
+        {
+            Assert.Equal([(1, "invalid-completion-envelope")], fallbacks);
+            Assert.Equal("第二段成功", committed["かきくです"]);
+        }
+    }
+
+    [Fact]
+    public async Task Non_success_http_status_throws_request_exception_instead_of_empty_response()
+    {
+        Assert.Equal(TimeSpan.FromSeconds(5), MachineTranslationHttp.ResolveRequestTimeout(isScriptRequest: false, configuredSeconds: 1));
+        Assert.Equal(TimeSpan.FromSeconds(90), MachineTranslationHttp.ResolveRequestTimeout(isScriptRequest: false, configuredSeconds: 90));
+        Assert.Equal(TimeSpan.FromSeconds(120), MachineTranslationHttp.ResolveRequestTimeout(isScriptRequest: true, configuredSeconds: 30));
+        Assert.Equal(TimeSpan.FromSeconds(180), MachineTranslationHttp.ResolveRequestTimeout(isScriptRequest: true, configuredSeconds: 180));
+
+        int attempts = 0;
+        using var handler = new DelegateHttpHandler(_ =>
+        {
+            int current = Interlocked.Increment(ref attempts);
+            if (current == 1)
+            {
+                return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests)
+                {
+                    Content = new StringContent("rate limited"),
+                });
+            }
+
+            var okJson = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                choices = new[]
+                {
+                    new
+                    {
+                        message = new
+                        {
+                            content = """{"version":1,"translations":[{"id":"t0000","text":"你好"}]}""",
+                        },
+                    },
+                },
+            });
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(okJson),
+            });
+        });
+        using var client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+
+        var gate = new RequestInFlightGate();
+        var queue = new TranslationQueue();
+        var coordinator = new ScriptAttemptCoordinator(gate, queue);
+        NovelScenarioSnapshot scene = NovelScenarioCandidateCollector.Capture(
+            [["message", "A", "こんにちは"]],
+            isComplete: true
+        );
+        var batch = new NovelScriptTranslationBatch(
+            "hmr_status",
+            scene,
+            [new NovelScriptTranslationTarget("こんにちは", "こんにちは")]
+        );
+
+        var rejectedReasons = new List<string>();
+        var requestErrors = new List<string>();
+        Dictionary<string, string>? committed = null;
+
+        var result = await coordinator.ExecuteBatchWithRetriesAsync(
+            batch,
+            maximumAttempts: 2,
+            maximumInFlight: static () => 1,
+            urgentPreemptGracePeriod: TimeSpan.FromSeconds(3),
+            isActive: static () => true,
+            sendPromptAsync: async (_, _, ct) =>
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, "https://llm.example.com/v1/chat/completions");
+                string raw = await MachineTranslationHttp.SendAndRequireSuccessAsync(
+                    client,
+                    req,
+                    TimeSpan.FromSeconds(5),
+                    cancellationToken: ct
+                );
+                return OpenAiResponse.Read(raw)!;
+            },
+            tryCommitTranslations: (_, translations) =>
+            {
+                committed = translations;
+                return true;
+            },
+            onRetryScheduled: static (_, _, _) => 0,
+            onRejected: (_, reason) => rejectedReasons.Add(reason),
+            onRequestException: (_, ex) => requestErrors.Add(ex.Message)
+        );
+
+        Assert.True(result.Succeeded);
+        Assert.Empty(rejectedReasons);
+        Assert.Single(requestErrors);
+        Assert.Contains("429", requestErrors[0]);
+        Assert.Equal("你好", committed!["こんにちは"]);
+    }
+
+    [Fact]
+    public async Task Dynamic_request_timeout_reloads_on_shared_infinite_client_and_distinguishes_urgent_preemption()
+    {
+        using var handler = new DelegateHttpHandler(async (_, ct) =>
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(120), ct);
+            var okJson = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                choices = new[]
+                {
+                    new
+                    {
+                        message = new
+                        {
+                            content = """{"version":1,"translations":[{"id":"t0000","text":"你好"}]}""",
+                        },
+                    },
+                },
+            });
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(okJson),
+            };
+        });
+        using var sharedClient = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+
+        var gate = new RequestInFlightGate();
+        var queue = new TranslationQueue();
+        var coordinator = new ScriptAttemptCoordinator(gate, queue);
+        NovelScenarioSnapshot scene = NovelScenarioCandidateCollector.Capture(
+            [["message", "A", "こんにちは"]],
+            isComplete: true
+        );
+        var batch = new NovelScriptTranslationBatch(
+            "hmr_timeout_reload",
+            scene,
+            [new NovelScriptTranslationTarget("こんにちは", "こんにちは")]
+        );
+
+        // Attempt 1 uses a 40ms timeout (times out as request-exception, NOT urgent preemption);
+        // Attempt 2 dynamically reloads a 2s timeout on the same HttpClient instance and succeeds.
+        TimeSpan currentTimeout = TimeSpan.FromMilliseconds(40);
+        var retryReasons = new List<(bool Preempted, string Reason)>();
+        var preemptedAttempts = new List<int>();
+
+        var result = await coordinator.ExecuteBatchWithRetriesAsync(
+            batch,
+            maximumAttempts: 2,
+            maximumInFlight: static () => 1,
+            urgentPreemptGracePeriod: TimeSpan.FromSeconds(5),
+            isActive: static () => true,
+            sendPromptAsync: async (_, _, ct) =>
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, "https://llm.example.com/v1/chat/completions");
+                string raw = await MachineTranslationHttp.SendAndRequireSuccessAsync(
+                    sharedClient,
+                    req,
+                    currentTimeout,
+                    cancellationToken: ct
+                );
+                return OpenAiResponse.Read(raw)!;
+            },
+            tryCommitTranslations: static (_, _) => true,
+            onRetryScheduled: (_, preempted, reason) =>
+            {
+                retryReasons.Add((preempted, reason));
+                currentTimeout = TimeSpan.FromSeconds(2);
+                return 0;
+            },
+            onPreempted: preemptedAttempts.Add
+        );
+
+        Assert.True(result.Succeeded);
+        Assert.Equal([(false, "request-exception")], retryReasons);
+        Assert.Empty(preemptedAttempts);
+
+        // Conversely, when urgent preemption cancels caller ct while requestTimeout is long,
+        // RunAttemptAsync classifies the cancellation as PreemptedByUrgent.
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var stallClient = new HttpClient(new StalledBodyHttpHandler())
+        {
+            Timeout = Timeout.InfiniteTimeSpan,
+        };
+        var preemptTask = coordinator.RunAttemptAsync(
+            maximumInFlight: static () => 1,
+            urgentPreemptGracePeriod: TimeSpan.FromMilliseconds(30),
+            isActive: static () => true,
+            executeAsync: async ct =>
+            {
+                started.TrySetResult();
+                using var req = new HttpRequestMessage(HttpMethod.Post, "https://llm.example.com/v1/chat/completions");
+                return await MachineTranslationHttp.SendAndRequireSuccessAsync(
+                    stallClient,
+                    req,
+                    TimeSpan.FromSeconds(30),
+                    cancellationToken: ct
+                );
+            }
+        );
+
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(queue.Enqueue("urgent-line", "dialogue", TranslationPriority.Urgent, static () => false));
+        var preemptOutcome = await preemptTask.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(preemptOutcome.Executed);
+        Assert.True(preemptOutcome.PreemptedByUrgent);
+    }
+
+    private sealed class DelegateHttpHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _send;
+
+        public DelegateHttpHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send)
+            : this((req, _) => send(req)) { }
+
+        public DelegateHttpHandler(
+            Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send
+        )
+        {
+            _send = send;
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken
+        ) => _send(request, cancellationToken);
+    }
+
     private sealed class StalledBodyHttpHandler : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(

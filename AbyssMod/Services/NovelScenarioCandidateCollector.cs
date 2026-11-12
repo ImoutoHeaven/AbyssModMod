@@ -708,23 +708,36 @@ internal sealed class NovelScriptTranslationBatch
                     rejectionReason = $"id-mismatch index={i} expected={expected.Id} actual={actual.Id}";
                     return false;
                 }
+            }
+
+            string? firstEntryRejection = null;
+            for (int i = 0; i < _targets.Count; i++)
+            {
+                TargetState expected = _targets[i];
+                TranslationPayload actual = document.Translations[i]!;
                 if (string.IsNullOrWhiteSpace(actual.Text))
                 {
-                    rejectionReason = $"empty-text id={expected.Id}";
-                    return false;
+                    firstEntryRejection ??= $"empty-text id={expected.Id}";
+                    continue;
                 }
                 if (!expected.Protected.TryRestore(actual.Text.Trim(), out string restored))
                 {
-                    rejectionReason = $"token-mismatch id={expected.Id}";
-                    return false;
+                    firstEntryRejection ??= $"token-mismatch id={expected.Id}";
+                    continue;
                 }
                 if (string.IsNullOrWhiteSpace(restored))
                 {
-                    rejectionReason = $"empty-restored-text id={expected.Id}";
-                    return false;
+                    firstEntryRejection ??= $"empty-restored-text id={expected.Id}";
+                    continue;
                 }
 
-                translations.Add(expected.Template, restored);
+                translations.TryAdd(expected.Template, restored);
+            }
+
+            if (translations.Count == 0)
+            {
+                rejectionReason = firstEntryRejection ?? "no-accepted-entries";
+                return false;
             }
 
             rejectionReason = "ok";

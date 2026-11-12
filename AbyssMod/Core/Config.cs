@@ -420,7 +420,7 @@ namespace AbyssMod
             MTTimeout = Plugin.ConfigFile.Bind(
                 "MachineTranslation",
                 "TimeoutSeconds",
-                30,
+                90,
                 "单次翻译请求超时秒数"
             );
             MTRequestPerSecond = Plugin.ConfigFile.Bind(

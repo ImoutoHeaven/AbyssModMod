@@ -837,6 +837,14 @@ internal sealed class ScriptAttemptCoordinator
                     {
                         throw;
                     }
+                    catch (JsonException ex)
+                    {
+                        fallbackReason = "invalid-completion-envelope";
+                        onRequestException?.Invoke(attempt, ex);
+                        if (isFinalAttempt)
+                            onTerminalFailure?.Invoke(fallbackReason);
+                        return false;
+                    }
                     catch (Exception ex)
                     {
                         fallbackReason = "request-exception";
@@ -945,6 +953,7 @@ internal sealed class ScriptAttemptCoordinator
                     bool succeeded = false;
                     string fallbackReason = "request-failed";
                     int attempts = 0;
+                    string[] unresolvedCandidates = Array.Empty<string>();
                     try
                     {
                         var result = await ExecuteBatchWithRetriesAsync(
@@ -961,12 +970,25 @@ internal sealed class ScriptAttemptCoordinator
                                 () => firstDispatchSignal.TrySetResult(),
                                 ct
                             ),
-                            (attempt, translations) => tryCommitTranslations(
-                                chunkIndex,
-                                chunkCount,
-                                attempt,
-                                translations
-                            ),
+                            (attempt, translations) =>
+                            {
+                                if (!tryCommitTranslations(
+                                        chunkIndex,
+                                        chunkCount,
+                                        attempt,
+                                        translations
+                                    ))
+                                    return false;
+
+                                unresolvedCandidates = plan.FallbackCandidates
+                                    .Where(candidate =>
+                                    {
+                                        var (template, _) = MachineTranslationTemplate.Normalize(candidate);
+                                        return !translations.ContainsKey(template);
+                                    })
+                                    .ToArray();
+                                return true;
+                            },
                             (attempt, preempted, reason) => onRetryScheduled(
                                 chunkIndex,
                                 chunkCount,
@@ -1016,7 +1038,20 @@ internal sealed class ScriptAttemptCoordinator
                     }
 
                     if (succeeded)
+                    {
+                        if (unresolvedCandidates.Length > 0 && isActive())
+                        {
+                            onChunkFallback?.Invoke(
+                                chunkIndex,
+                                chunkCount,
+                                unresolvedCandidates,
+                                "partial-entry-drop",
+                                attempts
+                            );
+                            return false;
+                        }
                         return true;
+                    }
 
                     if (fallbackReason == "cancelled")
                     {
@@ -1067,6 +1102,48 @@ internal sealed class ScriptAttemptCoordinator
 
 internal static class MachineTranslationHttp
 {
+    public static TimeSpan ResolveRequestTimeout(bool isScriptRequest, int configuredSeconds) =>
+        TimeSpan.FromSeconds(
+            isScriptRequest
+                ? Math.Max(120, configuredSeconds)
+                : Math.Max(5, configuredSeconds)
+        );
+
+    public static async Task<string> SendAndRequireSuccessAsync(
+        HttpClient client,
+        HttpRequestMessage request,
+        TimeSpan? requestTimeout = null,
+        string errorPrefix = "MT endpoint returned",
+        bool includeBodySnippetOnError = false,
+        CancellationToken cancellationToken = default
+    )
+    {
+        using var timeoutCts = requestTimeout.HasValue
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : null;
+        if (timeoutCts != null)
+            timeoutCts.CancelAfter(requestTimeout!.Value);
+
+        var (statusCode, isSuccess, body) = await SendAndReadBodyAsync(
+                client,
+                request,
+                timeoutCts?.Token ?? cancellationToken
+            )
+            .ConfigureAwait(false);
+        if (!isSuccess)
+        {
+            if (includeBodySnippetOnError && !string.IsNullOrEmpty(body))
+            {
+                string detail = body[..Math.Min(200, body.Length)];
+                throw new HttpRequestException($"{errorPrefix} {statusCode}: {detail}");
+            }
+
+            throw new HttpRequestException($"{errorPrefix} {statusCode}");
+        }
+
+        return body;
+    }
+
     public static async Task<(int StatusCode, bool IsSuccess, string Body)> SendAndReadBodyAsync(
         HttpClient client,
         HttpRequestMessage request,
