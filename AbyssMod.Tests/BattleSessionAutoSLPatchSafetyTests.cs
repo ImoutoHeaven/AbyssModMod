@@ -34,6 +34,7 @@ public sealed class BattleSessionAutoSLPatchSafetyTests
         Assert.DoesNotContain("[HarmonyPatch", patch);
         Assert.DoesNotContain("[HarmonyPostfix", patch);
         Assert.Contains("INativeDetour.CreateAndApply(", patch);
+        Assert.Contains("DotAbyss.NativeDetour.StartQuestAsync.PostObservers.", patch);
         Assert.Contains("IL2CPP.il2cpp_value_box(_ctClassPtr, (IntPtr)(&rawToken))", patch);
         Assert.Contains("ExpectedCancellationTokenSize = 8", helper);
         Assert.Contains("ExpectedUniTaskResultSize = 24", patch);

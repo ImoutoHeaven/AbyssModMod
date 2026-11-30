@@ -313,9 +313,14 @@ public static unsafe class BattleSessionAutoSLPatch
 
     private sealed class DetourSlot : IDisposable
     {
+        private const string PostObserverKeyPrefix =
+            "DotAbyss.NativeDetour.StartQuestAsync.PostObservers.";
+
         private readonly string _label;
         private readonly WrapHandler _wrap;
         private readonly StartQuestAsyncDelegate _callback;
+        private readonly List<Action<IntPtr, IntPtr>> _postObservers = new();
+        private string? _observerKey;
         private INativeDetour? _detour;
         private StartQuestAsyncDelegate? _trampoline;
 
@@ -329,10 +334,18 @@ public static unsafe class BattleSessionAutoSLPatch
         internal void Apply(IntPtr methodPointer)
         {
             _detour = INativeDetour.CreateAndApply(methodPointer, _callback, out _trampoline);
+            _observerKey = PostObserverKeyPrefix + methodPointer.ToInt64().ToString("X16");
+            AppDomain.CurrentDomain.SetData(_observerKey, _postObservers);
         }
 
         public void Dispose()
         {
+            if (_observerKey != null)
+            {
+                AppDomain.CurrentDomain.SetData(_observerKey, null);
+                _observerKey = null;
+            }
+
             _detour?.Dispose();
             _detour = null;
             _trampoline = null;
@@ -360,44 +373,73 @@ public static unsafe class BattleSessionAutoSLPatch
 
             try
             {
-                if (!Config.BattleSessionAutoSL.Value)
-                    return returned;
-
-                IntPtr boxedTask = IL2CPP.il2cpp_value_box(_uniTaskClassPtr, returned);
-                if (boxedTask == IntPtr.Zero)
-                    return returned;
-
-                IntPtr rawToken = cancellationTokenSourcePtr;
-                IntPtr boxedToken = IL2CPP.il2cpp_value_box(_ctClassPtr, (IntPtr)(&rawToken));
-                if (boxedToken == IntPtr.Zero)
-                    return returned;
-
-                var initial = new UniTask<BattleSessionStatusResponseEntity>(boxedTask);
-                var ct = new CancellationToken(boxedToken);
-                UniTask<BattleSessionStatusResponseEntity>? wrapped = _wrap(
-                    instancePtr,
-                    initial,
-                    ct
-                );
-                if (wrapped == null)
-                    return returned;
-
-                IntPtr wrappedPtr = IL2CPP.Il2CppObjectBaseToPtrNotNull(wrapped);
-                IntPtr unboxedWrapped = IL2CPP.il2cpp_object_unbox(wrappedPtr);
-                Buffer.MemoryCopy(
-                    unboxedWrapped.ToPointer(),
-                    returned.ToPointer(),
-                    ExpectedUniTaskResultSize,
-                    ExpectedUniTaskResultSize
-                );
-                GC.KeepAlive(wrapped);
+                if (Config.BattleSessionAutoSL.Value)
+                {
+                    IntPtr boxedTask = IL2CPP.il2cpp_value_box(_uniTaskClassPtr, returned);
+                    if (boxedTask != IntPtr.Zero)
+                    {
+                        IntPtr rawToken = cancellationTokenSourcePtr;
+                        IntPtr boxedToken = IL2CPP.il2cpp_value_box(_ctClassPtr, (IntPtr)(&rawToken));
+                        if (boxedToken != IntPtr.Zero)
+                        {
+                            var initial =
+                                new UniTask<BattleSessionStatusResponseEntity>(boxedTask);
+                            var ct = new CancellationToken(boxedToken);
+                            UniTask<BattleSessionStatusResponseEntity>? wrapped = _wrap(
+                                instancePtr,
+                                initial,
+                                ct
+                            );
+                            if (wrapped != null)
+                            {
+                                IntPtr wrappedPtr = IL2CPP.Il2CppObjectBaseToPtrNotNull(wrapped);
+                                IntPtr unboxedWrapped = IL2CPP.il2cpp_object_unbox(wrappedPtr);
+                                Buffer.MemoryCopy(
+                                    unboxedWrapped.ToPointer(),
+                                    returned.ToPointer(),
+                                    ExpectedUniTaskResultSize,
+                                    ExpectedUniTaskResultSize
+                                );
+                                GC.KeepAlive(wrapped);
+                            }
+                        }
+                    }
+                }
             }
             catch (Exception ex)
             {
                 Logger.Error($"[F11][BattleAutoSL] native detour failed ({_label}): {ex}");
             }
 
+            NotifyPostObservers(returned, instancePtr);
             return returned;
+        }
+
+        private void NotifyPostObservers(IntPtr returned, IntPtr instancePtr)
+        {
+            Action<IntPtr, IntPtr>[]? snapshot = null;
+            lock (_postObservers)
+            {
+                if (_postObservers.Count > 0)
+                    snapshot = _postObservers.ToArray();
+            }
+
+            if (snapshot == null)
+                return;
+
+            foreach (Action<IntPtr, IntPtr> observer in snapshot)
+            {
+                try
+                {
+                    observer(returned, instancePtr);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error(
+                        $"[F11][BattleAutoSL] post-observer failed ({_label}): {ex}"
+                    );
+                }
+            }
         }
     }
 }
