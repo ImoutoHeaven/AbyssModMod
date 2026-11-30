@@ -3,17 +3,13 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Reflection;
 using System.Runtime.InteropServices;
 using AbyssMod.Services;
 using BepInEx.Unity.IL2CPP.Hook;
 using Cysharp.Threading.Tasks;
-using HarmonyLib;
-using Il2CppInterop.Common;
 using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.InteropTypes;
 using Il2CppInterop.Runtime.Runtime;
-using Il2CppInterop.Runtime.Startup;
 using Il2CppSystem.Threading;
 using Project.Api;
 using Project.Ingame.Disaster;
@@ -28,7 +24,6 @@ namespace AbyssMod.Patches;
 /// </summary>
 public static unsafe class BattleSessionAutoSLPatch
 {
-    private const int ExpectedCancellationTokenSize = 8;
     private const int ExpectedUniTaskResultSize = 24;
 
     private const string ExplorationStartQuestMethod =
@@ -134,73 +129,30 @@ public static unsafe class BattleSessionAutoSLPatch
 
     internal static PreparedPlan Prepare()
     {
-        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
-        {
-            throw new PlatformNotSupportedException(
-                "BattleSessionAutoSL native ABI detour requires Windows x64."
-            );
-        }
-
-        IntPtr ctClassPtr = Il2CppClassPointerStore<CancellationToken>.NativeClassPtr;
+        IntPtr ctClassPtr =
+            NativeDetourHelper.RequireWindowsX64CancellationTokenClass("BattleSessionAutoSL");
         IntPtr uniTaskClassPtr =
             Il2CppClassPointerStore<UniTask<BattleSessionStatusResponseEntity>>.NativeClassPtr;
         uint align = 0;
-        int ctSize = ctClassPtr != IntPtr.Zero
-            ? IL2CPP.il2cpp_class_value_size(ctClassPtr, ref align)
-            : 0;
         int uniTaskSize = uniTaskClassPtr != IntPtr.Zero
             ? IL2CPP.il2cpp_class_value_size(uniTaskClassPtr, ref align)
             : 0;
-        if (ctSize != ExpectedCancellationTokenSize || uniTaskSize != ExpectedUniTaskResultSize)
+        if (uniTaskSize != ExpectedUniTaskResultSize)
         {
             throw new NotSupportedException(
-                $"Unexpected StartQuestAsync native ABI sizes: CancellationToken={ctSize}, UniTask={uniTaskSize}."
+                $"Unexpected StartQuestAsync native ABI size: UniTask={uniTaskSize}."
             );
         }
 
         var entries = new List<(TargetDefinition Target, IntPtr MethodPointer)>(Targets.Length);
         foreach (TargetDefinition target in Targets)
         {
-            MethodInfo method =
-                AccessTools.Method(
-                    target.DeclaringType,
-                    target.MethodName,
-                    new[] { typeof(CancellationToken) }
-                )
-                ?? throw new MissingMethodException(
-                    target.DeclaringType.FullName,
-                    target.MethodName
-                );
-            if (method.ReturnType != typeof(UniTask<BattleSessionStatusResponseEntity>))
-            {
-                throw new InvalidOperationException(
-                    $"Unexpected return type {method.ReturnType.FullName} for {target.DeclaringType.FullName}.{target.MethodName}."
-                );
-            }
-
-            FieldInfo methodInfoPtrField =
-                Il2CppInteropUtils.GetIl2CppMethodInfoPointerFieldForGeneratedMethod(method)
-                ?? throw new MissingFieldException(
-                    target.DeclaringType.FullName,
-                    "NativeMethodInfoPtr_" + target.MethodName
-                );
-            IntPtr methodInfoPtr = (IntPtr)(methodInfoPtrField.GetValue(null) ?? IntPtr.Zero);
-            if (methodInfoPtr == IntPtr.Zero)
-            {
-                throw new InvalidOperationException(
-                    $"Null native MethodInfo pointer for {target.DeclaringType.FullName}.{target.MethodName}."
-                );
-            }
-
-            IntPtr methodPointer =
-                UnityVersionHandler.Wrap((Il2CppMethodInfo*)methodInfoPtr).MethodPointer;
-            if (methodPointer == IntPtr.Zero)
-            {
-                throw new InvalidOperationException(
-                    $"Null native MethodPointer for {target.DeclaringType.FullName}.{target.MethodName}."
-                );
-            }
-
+            IntPtr methodPointer = NativeDetourHelper.ResolveMethodPointer(
+                target.DeclaringType,
+                target.MethodName,
+                new[] { typeof(CancellationToken) },
+                typeof(UniTask<BattleSessionStatusResponseEntity>)
+            );
             entries.Add((target, methodPointer));
         }
 

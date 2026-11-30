@@ -155,6 +155,9 @@ public static class PatchManager
         // 结算目录与原生 ABI 目标的校验必须先于第一次安装，否则失败会留下半安装状态。
         SettlementTargets();
         BattleSessionAutoSLPatch.PreparedPlan battleAutoSlPlan = BattleSessionAutoSLPatch.Prepare();
+        (IntPtr MethodPointer, IntPtr CtClassPtr) titleMoviePlan =
+            EnhancePatch.PrepareTitleMovieDetour();
+        IntPtr novelLogAddPointer = TranslationPatch.PrepareNovelLogAddDetour();
 
         int installed = 0;
         var deferred = new List<string>();
@@ -171,6 +174,8 @@ public static class PatchManager
         }
 
         BattleSessionAutoSLPatch.Install(battleAutoSlPlan);
+        EnhancePatch.InstallTitleMovieDetour(titleMoviePlan);
+        TranslationPatch.InstallNovelLogAddDetour(novelLogAddPointer);
 
         Logger.Info(
             $"[AbyssMod install] installed={installed}, deferred={deferred.Count}"

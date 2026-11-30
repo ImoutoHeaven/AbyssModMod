@@ -35,8 +35,8 @@ public static class PatchInventory
     }
 
     /// <summary>
-    /// 固定声明的结算记录目标：即使运行时目录解析成功，这些类型也必须继续存在并
-    /// 自行声明 CreateStageResults，否则视为覆盖缺口。
+    /// 固定声明的目标：包含必须存在并自行声明 CreateStageResults 的结算类型，以及改用原生 ABI detour
+    /// 的 CancellationToken 目标，确保它们在启动前 preflight 阶段仍然被校验。
     /// </summary>
     public static IReadOnlyList<PatchPreflightPolicy.PatchTargetSpec> PinnedTargetSpecs()
     {
@@ -54,6 +54,8 @@ public static class PatchInventory
                     )
             )
             .Concat(BattleSessionAutoSLPatch.TargetSpecs)
+            .Append(EnhancePatch.TitleMovieTargetSpec)
+            .Append(TranslationPatch.NovelLogAddTargetSpec)
             .ToArray();
     }
 

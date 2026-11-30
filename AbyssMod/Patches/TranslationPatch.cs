@@ -1,4 +1,7 @@
+using System.Runtime.InteropServices;
+using BepInEx.Unity.IL2CPP.Hook;
 using HarmonyLib;
+using Il2CppInterop.Runtime;
 using Absf;
 using Absf.Novel;
 using Il2CppSystem;
@@ -508,24 +511,121 @@ public static class TranslationPatch
         }
     }
 
-    [HarmonyPrefix]
-    [HarmonyPatch(typeof(NovelModelMessageLog), nameof(NovelModelMessageLog.Add))]
-    public static bool SetLogAdd(
-        string scriptId,
-        string assetId,
-        ref string charaName,
-        ref string message,
-        string logId,
-        NovelSound voice,
-        CancellationToken ct
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void NovelLogAddDelegate(
+        System.IntPtr instancePtr,
+        System.IntPtr scriptIdPtr,
+        System.IntPtr assetIdPtr,
+        System.IntPtr charaNamePtr,
+        System.IntPtr messagePtr,
+        System.IntPtr logIdPtr,
+        System.IntPtr voicePtr,
+        System.IntPtr cancellationTokenSourcePtr,
+        System.IntPtr methodInfo
+    );
+
+    private static INativeDetour _novelLogAddDetour;
+    private static NovelLogAddDelegate _novelLogAddCallback;
+    private static NovelLogAddDelegate _novelLogAddTrampoline;
+
+    internal static PatchPreflightPolicy.PatchTargetSpec NovelLogAddTargetSpec { get; } =
+        new(
+            nameof(TranslationPatch),
+            "SetLogAdd#1",
+            typeof(NovelModelMessageLog).FullName,
+            nameof(NovelModelMessageLog.Add),
+            new[]
+            {
+                typeof(string),
+                typeof(string),
+                typeof(string),
+                typeof(string),
+                typeof(string),
+                typeof(NovelSound),
+                typeof(CancellationToken),
+            }
+        );
+
+    internal static System.IntPtr PrepareNovelLogAddDetour()
+    {
+        NativeDetourHelper.RequireWindowsX64CancellationTokenClass("NovelModelMessageLog.Add");
+        return NativeDetourHelper.ResolveMethodPointer(
+            typeof(NovelModelMessageLog),
+            nameof(NovelModelMessageLog.Add),
+            new[]
+            {
+                typeof(string),
+                typeof(string),
+                typeof(string),
+                typeof(string),
+                typeof(string),
+                typeof(NovelSound),
+                typeof(CancellationToken),
+            },
+            typeof(void)
+        );
+    }
+
+    internal static void InstallNovelLogAddDetour(System.IntPtr methodPointer)
+    {
+        if (_novelLogAddDetour != null)
+            return;
+
+        _novelLogAddCallback = DetourNovelLogAdd;
+        _novelLogAddDetour = INativeDetour.CreateAndApply(
+            methodPointer,
+            _novelLogAddCallback,
+            out _novelLogAddTrampoline
+        );
+    }
+
+    private static void DetourNovelLogAdd(
+        System.IntPtr instancePtr,
+        System.IntPtr scriptIdPtr,
+        System.IntPtr assetIdPtr,
+        System.IntPtr charaNamePtr,
+        System.IntPtr messagePtr,
+        System.IntPtr logIdPtr,
+        System.IntPtr voicePtr,
+        System.IntPtr cancellationTokenSourcePtr,
+        System.IntPtr methodInfo
     )
     {
-        if (_refreshingMessage)
-            return false;
+        NovelLogAddDelegate trampoline = _novelLogAddTrampoline;
+        if (trampoline == null)
+            return;
 
-        charaName = HideUserPlaceholder(charaName);
-        message = HideUserPlaceholder(message);
-        return true;
+        try
+        {
+            if (_refreshingMessage)
+                return;
+
+            string charaName = IL2CPP.Il2CppStringToManaged(charaNamePtr);
+            string hiddenCharaName = HideUserPlaceholder(charaName);
+            if (!ReferenceEquals(hiddenCharaName, charaName))
+                charaNamePtr = IL2CPP.ManagedStringToIl2Cpp(hiddenCharaName);
+
+            string message = IL2CPP.Il2CppStringToManaged(messagePtr);
+            string hiddenMessage = HideUserPlaceholder(message);
+            if (!ReferenceEquals(hiddenMessage, message))
+                messagePtr = IL2CPP.ManagedStringToIl2Cpp(hiddenMessage);
+        }
+        catch (System.Exception ex)
+        {
+            Logger.Error($"[TranslationPatch] SetLogAdd native detour failed: {ex}");
+        }
+
+        trampoline(
+            instancePtr,
+            scriptIdPtr,
+            assetIdPtr,
+            charaNamePtr,
+            messagePtr,
+            logIdPtr,
+            voicePtr,
+            cancellationTokenSourcePtr,
+            methodInfo
+        );
     }
 
     [HarmonyPrefix]

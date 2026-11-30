@@ -1,7 +1,12 @@
+using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Absf;
 using AbyssMod.Services;
+using BepInEx.Unity.IL2CPP.Hook;
 using HarmonyLib;
+using Il2CppInterop.Runtime;
+using Il2CppInterop.Runtime.Runtime;
 using Il2CppSystem.Threading;
 using Project.Notice;
 using Project.Novel;
@@ -83,13 +88,86 @@ public static class EnhancePatch
         }
     }
 
-    [HarmonyPostfix]
-    [HarmonyPatch(typeof(Project.Title.TopView), nameof(Project.Title.TopView.PlayMovie))]
-    public static void DisableTitleMovie(Project.Title.TopView __instance, CancellationToken ct)
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void PlayMovieDelegate(
+        IntPtr instancePtr,
+        IntPtr cancellationTokenSourcePtr,
+        IntPtr methodInfo
+    );
+
+    private static INativeDetour _playMovieDetour;
+    private static PlayMovieDelegate _playMovieCallback;
+    private static PlayMovieDelegate _playMovieTrampoline;
+    private static IntPtr _ctClassPtr;
+
+    internal static PatchPreflightPolicy.PatchTargetSpec TitleMovieTargetSpec { get; } =
+        new(
+            nameof(EnhancePatch),
+            "DisableTitleMovie#1",
+            typeof(Project.Title.TopView).FullName,
+            nameof(Project.Title.TopView.PlayMovie),
+            new[] { typeof(CancellationToken) }
+        );
+
+    internal static (IntPtr MethodPointer, IntPtr CtClassPtr) PrepareTitleMovieDetour()
     {
-        if (!Config.TitleMovie.Value)
+        IntPtr ctClassPtr =
+            NativeDetourHelper.RequireWindowsX64CancellationTokenClass("DisableTitleMovie");
+        IntPtr methodPointer = NativeDetourHelper.ResolveMethodPointer(
+            typeof(Project.Title.TopView),
+            nameof(Project.Title.TopView.PlayMovie),
+            new[] { typeof(CancellationToken) },
+            typeof(void)
+        );
+        return (methodPointer, ctClassPtr);
+    }
+
+    internal static void InstallTitleMovieDetour((IntPtr MethodPointer, IntPtr CtClassPtr) prepared)
+    {
+        if (_playMovieDetour != null)
+            return;
+
+        _ctClassPtr = prepared.CtClassPtr;
+        _playMovieCallback = DetourPlayMovie;
+        _playMovieDetour = INativeDetour.CreateAndApply(
+            prepared.MethodPointer,
+            _playMovieCallback,
+            out _playMovieTrampoline
+        );
+    }
+
+    private static unsafe void DetourPlayMovie(
+        IntPtr instancePtr,
+        IntPtr cancellationTokenSourcePtr,
+        IntPtr methodInfo
+    )
+    {
+        PlayMovieDelegate trampoline = _playMovieTrampoline;
+        if (trampoline == null)
+            return;
+
+        trampoline(instancePtr, cancellationTokenSourcePtr, methodInfo);
+
+        try
         {
-            __instance.MovieSkip(ct);
+            if (Config.TitleMovie.Value || instancePtr == IntPtr.Zero)
+                return;
+
+            Project.Title.TopView instance =
+                Il2CppObjectPool.Get<Project.Title.TopView>(instancePtr);
+            if (instance == null)
+                return;
+
+            IntPtr rawToken = cancellationTokenSourcePtr;
+            IntPtr boxedToken = IL2CPP.il2cpp_value_box(_ctClassPtr, (IntPtr)(&rawToken));
+            if (boxedToken == IntPtr.Zero)
+                return;
+
+            instance.MovieSkip(new CancellationToken(boxedToken));
+        }
+        catch (Exception ex)
+        {
+            Logger.Error($"[EnhancePatch] DisableTitleMovie native detour failed: {ex}");
         }
     }
 
