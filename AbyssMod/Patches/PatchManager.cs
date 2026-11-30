@@ -152,8 +152,9 @@ public static class PatchManager
     /// </summary>
     public static void Initialize()
     {
-        // 结算目录的过期检查必须先于第一次安装，否则失败会留下半安装状态。
+        // 结算目录与原生 ABI 目标的校验必须先于第一次安装，否则失败会留下半安装状态。
         SettlementTargets();
+        BattleSessionAutoSLPatch.PreparedPlan battleAutoSlPlan = BattleSessionAutoSLPatch.Prepare();
 
         int installed = 0;
         var deferred = new List<string>();
@@ -168,6 +169,8 @@ public static class PatchManager
             Harmony.CreateAndPatchAll(entry.PatchClass);
             installed++;
         }
+
+        BattleSessionAutoSLPatch.Install(battleAutoSlPlan);
 
         Logger.Info(
             $"[AbyssMod install] installed={installed}, deferred={deferred.Count}"

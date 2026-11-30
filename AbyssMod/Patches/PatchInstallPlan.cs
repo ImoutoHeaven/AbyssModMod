@@ -50,7 +50,6 @@ public static class PatchInstallPlan
             ),
             Always(typeof(TranslationPatch)),
             Always(typeof(ItemPatch)),
-            Always(typeof(BattleSessionAutoSLPatch)),
             Always(typeof(TavernFirstCardAutoSLPatch)),
             Always(typeof(BattleSettlementPayloadProbePatch)),
             Always(typeof(BattleSettlementClearResponseProbePatch)),

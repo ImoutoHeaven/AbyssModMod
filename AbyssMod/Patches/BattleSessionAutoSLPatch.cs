@@ -1,7 +1,19 @@
+#nullable enable
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using AbyssMod.Services;
+using BepInEx.Unity.IL2CPP.Hook;
 using Cysharp.Threading.Tasks;
 using HarmonyLib;
+using Il2CppInterop.Common;
+using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.InteropTypes;
+using Il2CppInterop.Runtime.Runtime;
+using Il2CppInterop.Runtime.Startup;
 using Il2CppSystem.Threading;
 using Project.Api;
 using Project.Ingame.Disaster;
@@ -9,140 +21,431 @@ using Project.Ingame.Exploration;
 
 namespace AbyssMod.Patches;
 
-[HarmonyPatch]
-public static class BattleSessionAutoSLPatch
+/// <summary>
+/// Intercepts StartQuestAsync on the four battle API wrappers using Windows x64 native ABI
+/// detours. Harmony's Il2CppDetourMethodPatcher misboxes the inline 8-byte CancellationToken
+/// argument on 64-bit Windows, corrupting m_source and crashing inside il2cpp_runtime_invoke.
+/// </summary>
+public static unsafe class BattleSessionAutoSLPatch
 {
-    [HarmonyPostfix]
-    [HarmonyPatch(
-        typeof(ExplorationQuestPreserveAPIService),
-        "Project_Ingame_Exploration_IExplorationQuestAPIService_StartQuestAsync"
-    )]
-    private static void ExplorationPreservePostfix(
-        ExplorationQuestPreserveAPIService __instance,
-        CancellationToken ct,
-        ref UniTask<BattleSessionStatusResponseEntity> __result
-    )
+    private const int ExpectedCancellationTokenSize = 8;
+    private const int ExpectedUniTaskResultSize = 24;
+
+    private const string ExplorationStartQuestMethod =
+        "Project_Ingame_Exploration_IExplorationQuestAPIService_StartQuestAsync";
+    private const string DisasterStartQuestMethod =
+        "Project_Ingame_Disaster_IDisasterQuestAPIService_StartQuestAsync";
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr StartQuestAsyncDelegate(
+        IntPtr resultBuffer,
+        IntPtr instancePtr,
+        IntPtr cancellationTokenSourcePtr,
+        IntPtr methodInfo
+    );
+
+    internal delegate UniTask<BattleSessionStatusResponseEntity>? WrapHandler(
+        IntPtr instancePtr,
+        UniTask<BattleSessionStatusResponseEntity> initial,
+        CancellationToken ct
+    );
+
+    internal readonly struct TargetDefinition
     {
-        if (!Config.BattleSessionAutoSL.Value || __instance?._apiService == null)
+        internal TargetDefinition(
+            string siteLabel,
+            Type declaringType,
+            string methodName,
+            WrapHandler wrap
+        )
+        {
+            SiteLabel = siteLabel;
+            DeclaringType = declaringType;
+            MethodName = methodName;
+            Wrap = wrap;
+        }
+
+        internal string SiteLabel { get; }
+        internal Type DeclaringType { get; }
+        internal string MethodName { get; }
+        internal WrapHandler Wrap { get; }
+    }
+
+    internal readonly struct PreparedPlan
+    {
+        internal PreparedPlan(
+            IntPtr ctClassPtr,
+            IntPtr uniTaskClassPtr,
+            IReadOnlyList<(TargetDefinition Target, IntPtr MethodPointer)> entries
+        )
+        {
+            CtClassPtr = ctClassPtr;
+            UniTaskClassPtr = uniTaskClassPtr;
+            Entries = entries;
+        }
+
+        internal IntPtr CtClassPtr { get; }
+        internal IntPtr UniTaskClassPtr { get; }
+        internal IReadOnlyList<(TargetDefinition Target, IntPtr MethodPointer)> Entries { get; }
+    }
+
+    private static readonly TargetDefinition[] Targets =
+    {
+        new(
+            "ExplorationPreserve#1",
+            typeof(ExplorationQuestPreserveAPIService),
+            ExplorationStartQuestMethod,
+            WrapExplorationPreserve
+        ),
+        new(
+            "ExplorationResume#2",
+            typeof(ResumedQuestAPIService),
+            ExplorationStartQuestMethod,
+            WrapExplorationResume
+        ),
+        new(
+            "DisasterPreserve#3",
+            typeof(DisasterQuestPreserveAPIService),
+            DisasterStartQuestMethod,
+            WrapDisasterPreserve
+        ),
+        new(
+            "DisasterResume#4",
+            typeof(ResumedDisasterQuestAPIService),
+            DisasterStartQuestMethod,
+            WrapDisasterResume
+        ),
+    };
+
+    private static readonly List<DetourSlot> Slots = new();
+    private static IntPtr _ctClassPtr;
+    private static IntPtr _uniTaskClassPtr;
+
+    internal static IReadOnlyList<PatchPreflightPolicy.PatchTargetSpec> TargetSpecs { get; } =
+        Targets
+            .Select(target => new PatchPreflightPolicy.PatchTargetSpec(
+                nameof(BattleSessionAutoSLPatch),
+                target.SiteLabel,
+                target.DeclaringType.FullName!,
+                target.MethodName,
+                new[] { typeof(CancellationToken) }
+            ))
+            .ToArray();
+
+    internal static PreparedPlan Prepare()
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        {
+            throw new PlatformNotSupportedException(
+                "BattleSessionAutoSL native ABI detour requires Windows x64."
+            );
+        }
+
+        IntPtr ctClassPtr = Il2CppClassPointerStore<CancellationToken>.NativeClassPtr;
+        IntPtr uniTaskClassPtr =
+            Il2CppClassPointerStore<UniTask<BattleSessionStatusResponseEntity>>.NativeClassPtr;
+        uint align = 0;
+        int ctSize = ctClassPtr != IntPtr.Zero
+            ? IL2CPP.il2cpp_class_value_size(ctClassPtr, ref align)
+            : 0;
+        int uniTaskSize = uniTaskClassPtr != IntPtr.Zero
+            ? IL2CPP.il2cpp_class_value_size(uniTaskClassPtr, ref align)
+            : 0;
+        if (ctSize != ExpectedCancellationTokenSize || uniTaskSize != ExpectedUniTaskResultSize)
+        {
+            throw new NotSupportedException(
+                $"Unexpected StartQuestAsync native ABI sizes: CancellationToken={ctSize}, UniTask={uniTaskSize}."
+            );
+        }
+
+        var entries = new List<(TargetDefinition Target, IntPtr MethodPointer)>(Targets.Length);
+        foreach (TargetDefinition target in Targets)
+        {
+            MethodInfo method =
+                AccessTools.Method(
+                    target.DeclaringType,
+                    target.MethodName,
+                    new[] { typeof(CancellationToken) }
+                )
+                ?? throw new MissingMethodException(
+                    target.DeclaringType.FullName,
+                    target.MethodName
+                );
+            if (method.ReturnType != typeof(UniTask<BattleSessionStatusResponseEntity>))
+            {
+                throw new InvalidOperationException(
+                    $"Unexpected return type {method.ReturnType.FullName} for {target.DeclaringType.FullName}.{target.MethodName}."
+                );
+            }
+
+            FieldInfo methodInfoPtrField =
+                Il2CppInteropUtils.GetIl2CppMethodInfoPointerFieldForGeneratedMethod(method)
+                ?? throw new MissingFieldException(
+                    target.DeclaringType.FullName,
+                    "NativeMethodInfoPtr_" + target.MethodName
+                );
+            IntPtr methodInfoPtr = (IntPtr)(methodInfoPtrField.GetValue(null) ?? IntPtr.Zero);
+            if (methodInfoPtr == IntPtr.Zero)
+            {
+                throw new InvalidOperationException(
+                    $"Null native MethodInfo pointer for {target.DeclaringType.FullName}.{target.MethodName}."
+                );
+            }
+
+            IntPtr methodPointer =
+                UnityVersionHandler.Wrap((Il2CppMethodInfo*)methodInfoPtr).MethodPointer;
+            if (methodPointer == IntPtr.Zero)
+            {
+                throw new InvalidOperationException(
+                    $"Null native MethodPointer for {target.DeclaringType.FullName}.{target.MethodName}."
+                );
+            }
+
+            entries.Add((target, methodPointer));
+        }
+
+        return new PreparedPlan(ctClassPtr, uniTaskClassPtr, entries);
+    }
+
+    internal static void Install(PreparedPlan plan)
+    {
+        if (Slots.Count == Targets.Length)
             return;
 
+        _ctClassPtr = plan.CtClassPtr;
+        _uniTaskClassPtr = plan.UniTaskClassPtr;
+
+        var applied = new List<DetourSlot>(plan.Entries.Count);
+        try
+        {
+            foreach ((TargetDefinition target, IntPtr methodPointer) in plan.Entries)
+            {
+                var slot = new DetourSlot(
+                    $"{target.DeclaringType.Name}.{target.MethodName}",
+                    target.Wrap
+                );
+                slot.Apply(methodPointer);
+                applied.Add(slot);
+            }
+        }
+        catch
+        {
+            for (int i = applied.Count - 1; i >= 0; i--)
+                applied[i].Dispose();
+            throw;
+        }
+
+        Slots.AddRange(applied);
+    }
+
+    private static UniTask<BattleSessionStatusResponseEntity>? WrapExplorationPreserve(
+        IntPtr instancePtr,
+        UniTask<BattleSessionStatusResponseEntity> initial,
+        CancellationToken ct
+    )
+    {
+        ExplorationQuestPreserveAPIService? instance =
+            Il2CppObjectPool.Get<ExplorationQuestPreserveAPIService>(instancePtr);
+        if (instance?._apiService == null)
+            return null;
+
         // StartDungeon awaits this wrapper immediately before InitModelsForDungeon.
-        // Retries use the underlying service so they do not recursively re-enter this patch.
-        NetherAPIService netherApiService = __instance._apiService.TryCast<NetherAPIService>();
+        // Retries use the underlying service so they do not recursively re-enter this detour.
+        NetherAPIService? netherApiService = instance._apiService.TryCast<NetherAPIService>();
         if (netherApiService != null)
         {
             Logger.Info(
                 "[F11][NetherAutoSL] pre-model response intercepted; source=preserved"
             );
-            __result = BattleSessionAutoSL.RunNether(
-                __instance._apiService,
+            return BattleSessionAutoSL.RunNether(
+                instance._apiService,
                 netherApiService,
-                __result,
+                initial,
                 ct,
                 "preserved"
             );
-            return;
         }
 
         bool isIdleExploration =
-            __instance._apiService.TryCast<EncounterQuestAPIService>() != null;
+            instance._apiService.TryCast<EncounterQuestAPIService>() != null;
         if (!BattleSessionAutoSLRoutingPolicy.ShouldInterceptExploration(isIdleExploration))
-            return;
+            return null;
 
         Logger.Info(
             "[F11][BattleAutoSL] pre-model response intercepted; "
                 + $"mode={(isIdleExploration ? "idle-exploration" : "exploration")}, "
                 + "source=preserved"
         );
-        __result = BattleSessionAutoSL.RunExploration(
-            __instance._apiService,
-            __result,
+        return BattleSessionAutoSL.RunExploration(
+            instance._apiService,
+            initial,
             ct,
             "preserved"
         );
     }
 
-    [HarmonyPostfix]
-    [HarmonyPatch(
-        typeof(ResumedQuestAPIService),
-        "Project_Ingame_Exploration_IExplorationQuestAPIService_StartQuestAsync"
-    )]
-    private static void ExplorationResumePostfix(
-        ResumedQuestAPIService __instance,
-        CancellationToken ct,
-        ref UniTask<BattleSessionStatusResponseEntity> __result
+    private static UniTask<BattleSessionStatusResponseEntity>? WrapExplorationResume(
+        IntPtr instancePtr,
+        UniTask<BattleSessionStatusResponseEntity> initial,
+        CancellationToken ct
     )
     {
-        if (!Config.BattleSessionAutoSL.Value || __instance?._apiService == null)
-            return;
+        ResumedQuestAPIService? instance =
+            Il2CppObjectPool.Get<ResumedQuestAPIService>(instancePtr);
+        if (instance?._apiService == null)
+            return null;
 
         bool isIdleExploration =
-            __instance._apiService.TryCast<EncounterQuestAPIService>() != null;
+            instance._apiService.TryCast<EncounterQuestAPIService>() != null;
         if (!BattleSessionAutoSLRoutingPolicy.ShouldInterceptExploration(isIdleExploration))
-            return;
+            return null;
 
         Logger.Info(
             "[F11][BattleAutoSL] pre-model response intercepted; "
                 + $"mode={(isIdleExploration ? "idle-exploration" : "exploration")}, "
                 + "source=resumed"
         );
-        __result = BattleSessionAutoSL.RunExploration(
-            __instance._apiService,
-            __result,
+        return BattleSessionAutoSL.RunExploration(
+            instance._apiService,
+            initial,
             ct,
             "resumed"
         );
     }
 
-    [HarmonyPostfix]
-    [HarmonyPatch(
-        typeof(DisasterQuestPreserveAPIService),
-        "Project_Ingame_Disaster_IDisasterQuestAPIService_StartQuestAsync"
-    )]
-    private static void DisasterPreservePostfix(
-        DisasterQuestPreserveAPIService __instance,
-        CancellationToken ct,
-        ref UniTask<BattleSessionStatusResponseEntity> __result
+    private static UniTask<BattleSessionStatusResponseEntity>? WrapDisasterPreserve(
+        IntPtr instancePtr,
+        UniTask<BattleSessionStatusResponseEntity> initial,
+        CancellationToken ct
     )
     {
-        if (!Config.BattleSessionAutoSL.Value || __instance?._apiService == null)
-            return;
+        DisasterQuestPreserveAPIService? instance =
+            Il2CppObjectPool.Get<DisasterQuestPreserveAPIService>(instancePtr);
+        if (instance?._apiService == null)
+            return null;
 
         Logger.Info(
             "[F11][BattleAutoSL] pre-model response intercepted; "
                 + "mode=disaster, source=preserved"
         );
-        __result = BattleSessionAutoSL.RunDisaster(
-            __instance._apiService,
-            __result,
+        return BattleSessionAutoSL.RunDisaster(
+            instance._apiService,
+            initial,
             ct,
             "preserved"
         );
     }
 
-    [HarmonyPostfix]
-    [HarmonyPatch(
-        typeof(ResumedDisasterQuestAPIService),
-        "Project_Ingame_Disaster_IDisasterQuestAPIService_StartQuestAsync"
-    )]
-    private static void DisasterResumePostfix(
-        ResumedDisasterQuestAPIService __instance,
-        CancellationToken ct,
-        ref UniTask<BattleSessionStatusResponseEntity> __result
+    private static UniTask<BattleSessionStatusResponseEntity>? WrapDisasterResume(
+        IntPtr instancePtr,
+        UniTask<BattleSessionStatusResponseEntity> initial,
+        CancellationToken ct
     )
     {
-        if (!Config.BattleSessionAutoSL.Value || __instance?._apiService == null)
-            return;
+        ResumedDisasterQuestAPIService? instance =
+            Il2CppObjectPool.Get<ResumedDisasterQuestAPIService>(instancePtr);
+        if (instance?._apiService == null)
+            return null;
 
         Logger.Info(
             "[F11][BattleAutoSL] pre-model response intercepted; "
                 + "mode=disaster, source=resumed"
         );
-        __result = BattleSessionAutoSL.RunDisaster(
-            __instance._apiService,
-            __result,
+        return BattleSessionAutoSL.RunDisaster(
+            instance._apiService,
+            initial,
             ct,
             "resumed"
         );
+    }
+
+    private sealed class DetourSlot : IDisposable
+    {
+        private readonly string _label;
+        private readonly WrapHandler _wrap;
+        private readonly StartQuestAsyncDelegate _callback;
+        private INativeDetour? _detour;
+        private StartQuestAsyncDelegate? _trampoline;
+
+        internal DetourSlot(string label, WrapHandler wrap)
+        {
+            _label = label;
+            _wrap = wrap;
+            _callback = Invoke;
+        }
+
+        internal void Apply(IntPtr methodPointer)
+        {
+            _detour = INativeDetour.CreateAndApply(methodPointer, _callback, out _trampoline);
+        }
+
+        public void Dispose()
+        {
+            _detour?.Dispose();
+            _detour = null;
+            _trampoline = null;
+        }
+
+        private IntPtr Invoke(
+            IntPtr resultBuffer,
+            IntPtr instancePtr,
+            IntPtr cancellationTokenSourcePtr,
+            IntPtr methodInfo
+        )
+        {
+            StartQuestAsyncDelegate? trampoline = _trampoline;
+            if (trampoline == null)
+                return resultBuffer;
+
+            IntPtr returned = trampoline(
+                resultBuffer,
+                instancePtr,
+                cancellationTokenSourcePtr,
+                methodInfo
+            );
+            if (returned == IntPtr.Zero || instancePtr == IntPtr.Zero)
+                return returned;
+
+            try
+            {
+                if (!Config.BattleSessionAutoSL.Value)
+                    return returned;
+
+                IntPtr boxedTask = IL2CPP.il2cpp_value_box(_uniTaskClassPtr, returned);
+                if (boxedTask == IntPtr.Zero)
+                    return returned;
+
+                IntPtr rawToken = cancellationTokenSourcePtr;
+                IntPtr boxedToken = IL2CPP.il2cpp_value_box(_ctClassPtr, (IntPtr)(&rawToken));
+                if (boxedToken == IntPtr.Zero)
+                    return returned;
+
+                var initial = new UniTask<BattleSessionStatusResponseEntity>(boxedTask);
+                var ct = new CancellationToken(boxedToken);
+                UniTask<BattleSessionStatusResponseEntity>? wrapped = _wrap(
+                    instancePtr,
+                    initial,
+                    ct
+                );
+                if (wrapped == null)
+                    return returned;
+
+                IntPtr wrappedPtr = IL2CPP.Il2CppObjectBaseToPtrNotNull(wrapped);
+                IntPtr unboxedWrapped = IL2CPP.il2cpp_object_unbox(wrappedPtr);
+                Buffer.MemoryCopy(
+                    unboxedWrapped.ToPointer(),
+                    returned.ToPointer(),
+                    ExpectedUniTaskResultSize,
+                    ExpectedUniTaskResultSize
+                );
+                GC.KeepAlive(wrapped);
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"[F11][BattleAutoSL] native detour failed ({_label}): {ex}");
+            }
+
+            return returned;
+        }
     }
 }

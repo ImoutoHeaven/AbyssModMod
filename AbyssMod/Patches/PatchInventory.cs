@@ -53,6 +53,7 @@ public static class PatchInventory
                         StageResultsPatchTargets.MethodName
                     )
             )
+            .Concat(BattleSessionAutoSLPatch.TargetSpecs)
             .ToArray();
     }
 
