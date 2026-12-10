@@ -330,6 +330,37 @@ internal static class NovelScenarioCandidateCollector
         return new NovelScenarioSnapshot(capturedRows, candidates, isComplete);
     }
 
+    public static IReadOnlyList<string> CollectSceneIds(
+        string rootSceneId,
+        NovelScenarioSnapshot scene
+    )
+    {
+        var ids = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        string trimmedRoot = rootSceneId?.Trim() ?? string.Empty;
+        if (!string.IsNullOrEmpty(trimmedRoot) && seen.Add(trimmedRoot))
+            ids.Add(trimmedRoot);
+
+        if (scene == null)
+            return ids;
+
+        for (int i = 0; i < scene.Rows.Count; i++)
+        {
+            var row = scene.Rows[i];
+            if (row == null || row.Count <= 1)
+                continue;
+
+            if (!string.Equals(row[0]?.Trim(), "file", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            string segmentId = row[1]?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(segmentId) && seen.Add(segmentId))
+                ids.Add(segmentId);
+        }
+
+        return ids;
+    }
+
     public static (IReadOnlyList<string> Unresolved, int StaticHits, int KnownHits) FilterCandidates(
         string rootSceneId,
         NovelScenarioSnapshot scene,
@@ -339,7 +370,7 @@ internal static class NovelScenarioCandidateCollector
     {
         var seenInRows = new HashSet<string>(StringComparer.Ordinal);
         var missingStaticInAnySegment = new HashSet<string>(StringComparer.Ordinal);
-        string activeSceneId = rootSceneId ?? string.Empty;
+        string activeSceneId = rootSceneId?.Trim() ?? string.Empty;
 
         for (int i = 0; i < scene.Rows.Count; i++)
         {
@@ -348,11 +379,14 @@ internal static class NovelScenarioCandidateCollector
                 continue;
 
             if (row.Count > 1
-                && string.Equals(row[0], "file", StringComparison.OrdinalIgnoreCase)
-                && !string.IsNullOrEmpty(row[1]))
+                && string.Equals(row[0]?.Trim(), "file", StringComparison.OrdinalIgnoreCase))
             {
-                activeSceneId = row[1];
-                continue;
+                string segmentId = row[1]?.Trim() ?? string.Empty;
+                if (!string.IsNullOrEmpty(segmentId))
+                {
+                    activeSceneId = segmentId;
+                    continue;
+                }
             }
 
             if (!TryGetTranslatableText(row, out string text)
@@ -371,7 +405,7 @@ internal static class NovelScenarioCandidateCollector
         {
             bool coveredByStatic = seenInRows.Contains(candidate)
                 ? !missingStaticInAnySegment.Contains(candidate)
-                : hasStaticTranslation(rootSceneId ?? string.Empty, candidate);
+                : hasStaticTranslation(rootSceneId?.Trim() ?? string.Empty, candidate);
             if (coveredByStatic)
             {
                 staticHits++;
@@ -399,7 +433,7 @@ internal static class NovelScenarioCandidateCollector
         if (row == null || row.Count <= 2)
             return false;
 
-        string command = row[0];
+        string command = row[0]?.Trim() ?? string.Empty;
         if (!MessageCommands.Contains(command)
             && !string.Equals(command, "select", StringComparison.OrdinalIgnoreCase))
             return false;

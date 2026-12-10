@@ -9,6 +9,7 @@ using Il2CppSystem.Collections.Generic;
 using Il2CppSystem.Threading;
 using AbyssMod.Services;
 using Project;
+using Project.Interaction;
 using Project.Library;
 using Project.MainStory;
 using Project.Novel;
@@ -81,11 +82,21 @@ public static class TranslationPatch
     [HarmonyPatch(typeof(NovelPathUtility), nameof(NovelPathUtility.GetNovelScenarioDirectory))]
     public static void SetupTranslation(string novelId)
     {
-        if (!Config.Translation.Value)
+        if (!Config.Translation.Value || Plugin.Trans == null || string.IsNullOrEmpty(novelId))
             return;
 
         Plugin.Log.LogInfo($"NovelId: {novelId}");
         Plugin.Trans.EnsureNovelTranslationLoaded(novelId);
+    }
+
+    [HarmonyPostfix]
+    [HarmonyPatch(
+        typeof(NovelPathUtility),
+        nameof(NovelPathUtility.GetNovelScriptFileAssetDirectory)
+    )]
+    public static void SetupScriptFileAssetTranslation(string novelId)
+    {
+        SetupTranslation(novelId);
     }
 
     [HarmonyPostfix]
@@ -96,7 +107,6 @@ public static class TranslationPatch
     )
     {
         if (!Config.Translation.Value
-            || !Config.MTEnabled.Value
             || __instance == null
             || __result == null)
             return;
@@ -130,6 +140,18 @@ public static class TranslationPatch
                 rows,
                 rows.Count == __result.Count
             );
+            if (Plugin.Trans != null)
+            {
+                foreach (
+                    string segmentId in NovelScenarioCandidateCollector.CollectSceneIds(
+                        sceneId,
+                        scene
+                    )
+                )
+                    Plugin.Trans.EnsureNovelTranslationLoaded(segmentId);
+            }
+            if (!Config.MTEnabled.Value)
+                return;
             var candidates = scene.Candidates;
             var (pending, staticHits, knownHits) = NovelScenarioCandidateCollector.FilterCandidates(
                 sceneId,
@@ -779,21 +801,31 @@ public static class TranslationPatch
     )]
     public static void SetLibraryPopup(LibraryNovelPlayPopupController __instance, TextPopup popup)
     {
-        if (Config.Translation.Value)
-        {
-            string title = __instance._model.Title;
-            if (
-                !string.IsNullOrEmpty(title)
-                && Plugin.Trans.Titles.TryGetValue(title, out string tTitle)
-            )
-                popup._titleText.text = tTitle;
+        if (!Config.Translation.Value || Plugin.Trans == null || __instance?._model == null || popup == null)
+            return;
 
-            string description = __instance._model.Description;
-            if (
-                !string.IsNullOrEmpty(description)
-                && Plugin.Trans.Descriptions.TryGetValue(description, out string tDescription)
-            )
-                popup._contentText.text = tDescription;
+        string title = __instance._model.Title;
+        if (!string.IsNullOrEmpty(title) && popup._titleText != null)
+        {
+            string translatedTitle = ResolveMetadataText(
+                Plugin.Trans.Titles,
+                TranslationPaths.Titles,
+                title
+            );
+            if (!string.Equals(title, translatedTitle, System.StringComparison.Ordinal))
+                popup._titleText.text = translatedTitle;
+        }
+
+        string description = __instance._model.Description;
+        if (!string.IsNullOrEmpty(description) && popup._contentText != null)
+        {
+            string translatedDescription = ResolveMetadataText(
+                Plugin.Trans.Descriptions,
+                TextClassifier.Dialogue,
+                description
+            );
+            if (!string.Equals(description, translatedDescription, System.StringComparison.Ordinal))
+                popup._contentText.text = translatedDescription;
         }
     }
 
@@ -801,15 +833,37 @@ public static class TranslationPatch
     [HarmonyPatch(typeof(StoryQuestDetailPopup), nameof(StoryQuestDetailPopup.Setup))]
     public static void SetStoryQuestDetail(StoryQuestDetailPopup __instance)
     {
-        if (Config.Translation.Value)
-        {
-            string description = __instance._storyDescription.text;
-            if (
-                !string.IsNullOrEmpty(description)
-                && Plugin.Trans.Descriptions.TryGetValue(description, out string tDescription)
-            )
-                __instance._storyDescription.text = tDescription;
-        }
+        if (!Config.Translation.Value || Plugin.Trans == null || __instance?._storyDescription == null)
+            return;
+
+        string description = __instance._storyDescription.text;
+        if (string.IsNullOrEmpty(description))
+            return;
+
+        string translated = ResolveMetadataText(
+            Plugin.Trans.Descriptions,
+            TextClassifier.Dialogue,
+            description
+        );
+        if (!string.Equals(description, translated, System.StringComparison.Ordinal))
+            __instance._storyDescription.text = translated;
+    }
+
+    [HarmonyPrefix]
+    [HarmonyPatch(
+        typeof(ConfirmEventStoryPopup),
+        nameof(ConfirmEventStoryPopup.InitializeView)
+    )]
+    public static void SetConfirmEventStoryPopup(ref string novelName)
+    {
+        if (!Config.Translation.Value || Plugin.Trans == null || string.IsNullOrEmpty(novelName))
+            return;
+
+        novelName = ResolveMetadataText(
+            Plugin.Trans.Titles,
+            TranslationPaths.Titles,
+            novelName
+        );
     }
 
     private static bool ContainsUserPlaceholder(string value) =>

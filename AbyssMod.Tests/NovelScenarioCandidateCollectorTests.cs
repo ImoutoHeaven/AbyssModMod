@@ -478,4 +478,36 @@ public class NovelScenarioCandidateCollectorTests
         Assert.Equal("再见", translations["さようなら"]);
         Assert.False(translations.ContainsKey("おかえり、<user>"));
     }
+
+    [Fact]
+    public void Collect_scene_ids_and_command_parsing_trim_whitespace_and_deduplicate_segments()
+    {
+        NovelScenarioSnapshot scene = NovelScenarioCandidateCollector.Capture(
+            [
+                [" file ", " evs_10300050201 "],
+                [" message ", "A", "一行目の台詞", ""],
+                ["file", "evs_10300050202"],
+                [" select ", "branch", "選択肢です"],
+                ["file", "evs_10300050201"],
+            ],
+            isComplete: true
+        );
+
+        Assert.Equal(
+            ["evs_10300050201", "evs_10300050202"],
+            NovelScenarioCandidateCollector.CollectSceneIds(" evs_10300050201 ", scene)
+        );
+        Assert.Equal(["一行目の台詞", "選択肢です"], scene.Candidates);
+
+        var (unresolved, staticHits, knownHits) = NovelScenarioCandidateCollector.FilterCandidates(
+            "evs_10300050201",
+            scene,
+            (activeId, text) => activeId == "evs_10300050201" && text == "一行目の台詞",
+            static _ => false
+        );
+
+        Assert.Equal(1, staticHits);
+        Assert.Equal(0, knownHits);
+        Assert.Equal(["選択肢です"], unresolved);
+    }
 }
