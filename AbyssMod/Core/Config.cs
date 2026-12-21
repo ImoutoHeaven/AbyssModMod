@@ -52,6 +52,11 @@ namespace AbyssMod
         public static ConfigEntry<string> BattleSessionAutoSLNetherBattleStrategy;
         public static ConfigEntry<string> BattleSessionAutoSLNetherMiniBossStrategy;
         public static ConfigEntry<string> BattleSessionAutoSLNetherBossStrategy;
+        public static ConfigEntry<string> BattleSessionAutoSLNether2BattleStrategy;
+        public static ConfigEntry<string> BattleSessionAutoSLNether2MiniBossStrategy;
+        public static ConfigEntry<string> BattleSessionAutoSLNether2BossStrategy;
+        public static ConfigEntry<int> BattleSessionAutoSLNetherMinimumEquipmentRank;
+        public static ConfigEntry<int> BattleSessionAutoSLNether2MinimumEquipmentRank;
         public static ConfigEntry<bool> BattleSessionAutoSLNetherEquipmentOnly;
         public static ConfigEntry<NetherWeaponTypeFilter> BattleSessionAutoSLNetherWeaponTypes;
         public static ConfigEntry<NetherPreserveMode> BattleSessionAutoSLNetherPreserveMode;
@@ -260,6 +265,37 @@ namespace AbyssMod
                     + "Targets are Off, NoEffect, Silver, Purple, Gold, Red, UniqueWeapon. Ranges are inclusive; the last matching clause wins. "
                     + "Off bypasses drop, equipment, and preserve evaluation. Invalid or unmatched strategies fail open; e.g. *=Gold;100,110=Red."
             );
+            BattleSessionAutoSLNether2BattleStrategy = Plugin.ConfigFile.Bind(
+                "BattleSessionAutoSL.Targets",
+                "Nether2BattleStrategy",
+                Nether2StrategyDefaults.Battle,
+                "Nether2 (BattleQuestType=111) Battle/Event/Roulette/GreedAltar floor strategy. Same grammar as NetherBattleStrategy."
+            );
+            BattleSessionAutoSLNether2MiniBossStrategy = Plugin.ConfigFile.Bind(
+                "BattleSessionAutoSL.Targets",
+                "Nether2MiniBossStrategy",
+                Nether2StrategyDefaults.MiniBoss,
+                "Nether2 (BattleQuestType=111) MiniBoss floor strategy. Same grammar as NetherBattleStrategy."
+            );
+            BattleSessionAutoSLNether2BossStrategy = Plugin.ConfigFile.Bind(
+                "BattleSessionAutoSL.Targets",
+                "Nether2BossStrategy",
+                Nether2StrategyDefaults.Boss,
+                "Nether2 (BattleQuestType=111) Boss floor strategy. Same grammar as NetherBattleStrategy."
+            );
+            BattleSessionAutoSLNetherMinimumEquipmentRank = Plugin.ConfigFile.Bind(
+                "BattleSessionAutoSL.Targets",
+                "NetherMinimumEquipmentRank",
+                0,
+                "Nether1 装备袋最低 Rank 过滤（0 表示停用，有效范围 0..7）；非 0 时要求 NetherEquipmentOnly=true。"
+            );
+            BattleSessionAutoSLNether2MinimumEquipmentRank = Plugin.ConfigFile.Bind(
+                "BattleSessionAutoSL.Targets",
+                "Nether2MinimumEquipmentRank",
+                0,
+                "Nether2 装备袋最低 Rank 过滤（0 表示停用，有效范围 0..7）；非 0 时要求 NetherEquipmentOnly=true。"
+                    + "2104xx 动态袋在 Nether2 中于 <=6 时匹配，在 >=7 或 Nether1 中 fail-closed。"
+            );
             BattleSessionAutoSLNetherEquipmentOnly = Plugin.ConfigFile.Bind(
                 "BattleSessionAutoSL.Targets",
                 "NetherEquipmentOnly",
@@ -277,12 +313,12 @@ namespace AbyssMod
                 "BattleSessionAutoSL.Targets",
                 "NetherWeaponTypes",
                 NetherWeaponTypeFilter.Any,
-                "Nether 装备袋武器类型多选过滤器：\n"
-                    + "- Any（默认）：不筛选武器类型，保持旧版行为。\n"
-                    + "- 可用英文逗号组合：OneHandSword, GreatSword, Fists, Bow, Gun, Staff, Grimoire, Pickel。\n"
-                    + "只作用于已验证 content_type=31、MItems.type=91 的 Nether 装备袋；"
+                "Nether 装备袋类型多选过滤器：\n"
+                    + "- Any（默认）：不筛选武器/防具/饰品类型，保持旧版行为。\n"
+                    + "- 可用英文逗号组合：OneHandSword, GreatSword, Fists, Bow, Gun, Staff, Grimoire, Pickel, Mail, Cloak, WorkWear, Accessory。\n"
+                    + "只作用于已验证 MItems.type=91 的装备袋；非装备袋 BOX（如 190049）在非 Any 时跳过且不报错。"
                     + "启用非 Any 时必须保持 NetherEquipmentOnly=true。\n"
-                    + "无法解析袋子武器类别或配置非法时会 accept-error 并放行当前响应，避免无限重投。"
+                    + "无法解析袋子类型或配置非法时会 accept-error 并放行当前响应，避免无限重投。"
             );
             BattleSessionAutoSLNetherPreserveMode = Plugin.ConfigFile.Bind(
                 "BattleSessionAutoSL.Targets",
@@ -298,21 +334,22 @@ namespace AbyssMod
                 "BattleSessionAutoSL.Targets",
                 "NetherPreserveItemIds",
                 string.Empty,
-                "Nether MItems.type=90 物品保留白名单；填写十进制 item ID，"
+                "Nether MItems.type=90 或 91 物品保留白名单；填写十进制 item ID，"
                     + "多个 ID 用逗号、分号或空白分隔。默认留空表示禁用。\n"
                     + "只检查 enemies[*].drops；与装备匹配分支的 AND/OR 组合"
                     + "由 NetherPreserveMode 控制。\n"
-                    + "白名单分支只认 content_type=31 且 MItems.type=90，"
-                    + "不检查 is_rare_drop、rarity_level，也不要求 MItems.rarity 与掉落 rarity 一致。\n"
-                    + "当前可配置 ID：\n"
+                    + "白名单分支识别 content_type=30/31 且 MItems.type=90/91；"
+                    + "type=91 命中后仍参与装备分支评估，可在 PreserveMode=AND 下同时满足两侧。\n"
+                    + "当前可配置示例 ID：\n"
                     + "- 200001 = Lost Signal「深渊」：战败时也可带回已获得物品\n"
                     + "- 200002 = Gate Key「深渊」：深渊入场道具\n"
                     + "- 200003 = 被侵蚀的齿轮：深部调查素材\n"
                     + "- 200004 = 侵蚀方块：深部调查素材\n"
                     + "- 200005 = 被侵蚀的宝石：深部调查素材\n"
                     + "- 200006 = 被侵蚀的结晶：深部调查素材\n"
+                    + "- 190049 = rank6武器BOX（type=91, content_type=30）\n"
                     + "示例（保留全部深部调查素材）：200003,200004,200005,200006\n"
-                    + "无效 ID、非 type=90 ID 或主数据缺失会 accept-error 并放行，避免卡死。"
+                    + "无效 ID、非 type=90/91 ID 或主数据缺失会 accept-error 并放行，避免卡死。"
             );
             TavernAutoSLFirstCardTarget = Plugin.ConfigFile.Bind(
                 "TavernAutoSL",

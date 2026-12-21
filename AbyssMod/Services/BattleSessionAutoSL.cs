@@ -553,24 +553,37 @@ public static class BattleSessionAutoSL
                 return AcceptWithoutNetherPolicy(response, CreateLocationBypass($"invalid-nether-map-floor-id:{param.MNetherMapFloorId}"));
             }
 
+            NetherQuestScope questScope = NetherQuestScopeClassifier.Classify((int)param.QuestType);
+            int minimumEquipmentRank = questScope == NetherQuestScope.Nether2
+                ? Config.BattleSessionAutoSLNether2MinimumEquipmentRank.Value
+                : Config.BattleSessionAutoSLNetherMinimumEquipmentRank.Value;
+
             if (!NetherFloorEncounterCatalog.TryGetRawFloorType(
                 param.MNetherMapFloorId, out int rawFloorType, out string classificationError
             ))
             {
-                return AcceptWithoutNetherPolicy(response, CreateLocationBypass(classificationError));
+                return AcceptWithoutNetherPolicy(
+                    response, CreateLocationBypass(classificationError), questScope, minimumEquipmentRank
+                );
             }
 
             NetherRuntimeDecision runtimeDecision = NetherRuntimeDecisionEngine.Resolve(
+                questScope,
                 rawFloorType,
                 param.FloorLevel,
                 new NetherStrategySettings(
                     Config.BattleSessionAutoSLNetherBattleStrategy.Value,
                     Config.BattleSessionAutoSLNetherMiniBossStrategy.Value,
                     Config.BattleSessionAutoSLNetherBossStrategy.Value
+                ),
+                new NetherStrategySettings(
+                    Config.BattleSessionAutoSLNether2BattleStrategy.Value,
+                    Config.BattleSessionAutoSLNether2MiniBossStrategy.Value,
+                    Config.BattleSessionAutoSLNether2BossStrategy.Value
                 )
             );
             if (!runtimeDecision.RequiresDropEvaluation)
-                return AcceptWithoutNetherPolicy(response, runtimeDecision);
+                return AcceptWithoutNetherPolicy(response, runtimeDecision, questScope, minimumEquipmentRank);
 
             NetherBattleDropProbeReport report = NetherBattleDropProbe.Parse(response?.stage_detail);
             bool equipmentOnly = Config.BattleSessionAutoSLNetherEquipmentOnly.Value;
@@ -605,7 +618,9 @@ public static class BattleSessionAutoSL
                     equipmentOnly,
                     preserveMode,
                     preservedItemIds,
-                    weaponTypes
+                    weaponTypes,
+                    minimumEquipmentRank,
+                    questScope
                 );
             }
 
@@ -615,12 +630,14 @@ public static class BattleSessionAutoSL
                 evaluation,
                 evaluation.ShouldRetry ? "retry" : evaluation.Targets.Count > 0 ? "accept-target" : "accept-error",
                 runtimeDecision.Reason,
+                questScope,
                 runtimeDecision.EncounterKind,
                 runtimeDecision.RawFloorType,
                 runtimeDecision.ConfigKey,
                 runtimeDecision.StrategyText,
                 runtimeDecision.StrategyDecision,
                 equipmentOnly,
+                minimumEquipmentRank,
                 weaponTypes,
                 preserveMode,
                 preservedItemIds,
@@ -650,12 +667,14 @@ public static class BattleSessionAutoSL
             NetherBattleDropEvaluation evaluation,
             string decision,
             string strategyError,
+            NetherQuestScope questScope,
             NetherEncounterKind encounterKind,
             int rawFloorType,
             string configKey,
             string strategyText,
             NetherFloorStrategyDecision strategyDecision,
             bool equipmentOnly,
+            int minimumEquipmentRank,
             NetherWeaponTypeFilter weaponTypes,
             NetherPreserveMode preserveMode,
             HashSet<long> preservedItemIds,
@@ -671,10 +690,10 @@ public static class BattleSessionAutoSL
                     + $"equipmentTargets={evaluation.EquipmentTargetCount}, "
                     + $"preserveTargets={evaluation.PreservedItemTargetCount}, "
                     + $"combinedMatched={evaluation.StopConditionMatched}, decision={decision}, "
-                    + $"floorType={rawFloorType}, encounter={encounterKind}, configKey={configKey}, "
+                    + $"netherScope={questScope}, floorType={rawFloorType}, encounter={encounterKind}, configKey={configKey}, "
                     + $"strategy={strategyText}, selector={strategyDecision.Selector}, clause={strategyDecision.ClauseIndex}, "
                     + $"target={strategyDecision.Target}, strategyMatched={strategyDecision.Matched}, strategyError={strategyError}, "
-                    + $"equipmentOnly={equipmentOnly}, weaponTypes={weaponTypes}, "
+                    + $"equipmentOnly={equipmentOnly}, minRank={minimumEquipmentRank}, weaponTypes={weaponTypes}, "
                     + $"preserveMode={preserveMode}, rawPreserveItemIds={rawPreserveItemIds}, "
                     + $"parsedPreserveItemIds={NetherPreserveItemIdParser.Format(preservedItemIds)}, "
                     + $"probeError={report.Error}, "
@@ -688,7 +707,12 @@ public static class BattleSessionAutoSL
             Logger.Info($"{LogPrefix} targets={evaluation.FormatTargets()}");
         }
 
-        private bool AcceptWithoutNetherPolicy(BattleSessionStatusResponseEntity response, NetherRuntimeDecision runtimeDecision)
+        private bool AcceptWithoutNetherPolicy(
+            BattleSessionStatusResponseEntity response,
+            NetherRuntimeDecision runtimeDecision,
+            NetherQuestScope questScope = NetherQuestScope.Unknown,
+            int minimumEquipmentRank = 0
+        )
         {
             NetherBypassTraceInput trace = NetherBypassTraceInput.FromStageDetail(response?.stage_detail);
             var report = new NetherBattleDropProbeReport(
@@ -702,9 +726,10 @@ public static class BattleSessionAutoSL
             LogNetherAttempt(
                 response, report, evaluation,
                 runtimeDecision.Kind == NetherRuntimeDecisionKind.AcceptError ? "accept-error" : "accept-off",
-                runtimeDecision.Reason, runtimeDecision.EncounterKind, runtimeDecision.RawFloorType,
+                runtimeDecision.Reason, questScope, runtimeDecision.EncounterKind, runtimeDecision.RawFloorType,
                 runtimeDecision.ConfigKey, runtimeDecision.StrategyText, runtimeDecision.StrategyDecision,
                 Config.BattleSessionAutoSLNetherEquipmentOnly.Value,
+                minimumEquipmentRank,
                 weaponTypes,
                 preserveMode,
                 new HashSet<long>(),
@@ -727,7 +752,7 @@ public static class BattleSessionAutoSL
             if (param == null)
                 return "netherLocation=missing";
 
-            return $"netherId={param.MNetherId}, mapId={param.MNetherMapId}, "
+            return $"questType={(int)param.QuestType}, netherId={param.MNetherId}, mapId={param.MNetherMapId}, "
                 + $"mNetherMapFloorId={param.MNetherMapFloorId}, floorLevel={param.FloorLevel}, floorIndex={param.FloorIndex}";
         }
     }
