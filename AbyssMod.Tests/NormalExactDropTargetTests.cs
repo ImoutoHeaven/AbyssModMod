@@ -132,4 +132,23 @@ public sealed class NormalExactDropTargetTests
         Assert.False(NormalExactDropTarget.TryFormatTypeName(30, out string typeName));
         Assert.Equal(string.Empty, typeName);
     }
+
+    [Theory]
+    [InlineData("Weapon:91010640+", BattleSessionAutoSLPolicy.WeaponContentType, 91010640L)]
+    [InlineData("Armor:92010640+", BattleSessionAutoSLPolicy.ArmorContentType, 92010640L)]
+    [InlineData("Accessory:93010740+", BattleSessionAutoSLPolicy.AccessoryContentType, 93010740L)]
+    public void Rank_six_and_seven_family_tokens_round_trip_canonically(
+        string raw,
+        int expectedType,
+        long expectedId
+    )
+    {
+        NormalExactDropTargetParseResult result = NormalExactDropTargetParser.Parse(raw);
+
+        NormalExactDropTarget target = Assert.Single(result.Targets);
+        Assert.Equal(NormalDropTargetMatchMode.FamilyAtOrAbove, target.MatchMode);
+        Assert.Equal(expectedType, target.ContentType);
+        Assert.Equal(expectedId, target.ContentId);
+        Assert.Equal(raw, target.Token);
+    }
 }

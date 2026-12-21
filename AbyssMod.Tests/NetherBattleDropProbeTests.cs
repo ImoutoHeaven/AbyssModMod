@@ -359,13 +359,20 @@ public class NetherBattleDropProbeTests
     }
 
     [Fact]
-    public void Policy_fails_open_when_preserve_id_is_not_a_type90_master_item()
+    public void Policy_fails_open_when_preserve_id_is_not_a_type90_or_type91_master_item()
     {
-        NetherBattleDropProbeReport report = NetherBattleDropProbe.Parse(StageDetail);
+        const string materialDrop = """
+            {
+              "enemies": [{ "sid": 1, "drops": [11] }],
+              "drops": [
+                { "sid": 11, "content_type": 30, "content_id": 20001, "amount": 1, "rarity_level": 0, "is_rare_drop": 0 }
+              ]
+            }
+            """;
+        NetherBattleDropProbeReport report = NetherBattleDropProbe.Parse(materialDrop);
         var masterItems = new Dictionary<long, NetherItemMasterInfo>
         {
-            [210021] = new(91, 3),
-            [210011] = new(91, 2),
+            [20001] = new(20, 2, IsEquipmentBag: false),
         };
 
         NetherBattleDropEvaluation evaluation = NetherBattleAutoSLPolicy.Evaluate(
@@ -373,11 +380,11 @@ public class NetherBattleDropProbeTests
             masterItems,
             NetherSlTarget.Gold,
             equipmentOnly: true,
-            preservedItemIds: new HashSet<long> { 210021 }
+            preservedItemIds: new HashSet<long> { 20001 }
         );
 
         Assert.False(evaluation.ShouldRetry);
-        Assert.Equal("preserve-item-type-mismatch:210021:91", evaluation.Error);
+        Assert.Equal("preserve-item-type-mismatch:20001:20", evaluation.Error);
     }
 
     [Fact]
@@ -809,6 +816,265 @@ public class NetherBattleDropProbeTests
 
         Assert.NotEmpty(trace.Error);
         Assert.Empty(trace.RootDrops);
+    }
+
+    [Theory]
+    [InlineData(210001, "ナゾの袋ランク3(片手剣)", 3, false)]
+    [InlineData(210038, "ナゾの袋ランク3(ピッケル)", 3, false)]
+    [InlineData(210101, "ナゾの袋ランク4(片手剣)", 4, false)]
+    [InlineData(210201, "ナゾの袋ランク5(片手剣)", 5, false)]
+    [InlineData(210338, "浸食ナゾの袋ランク5(ピッケル)", 5, false)]
+    [InlineData(210401, "ナゾの袋(片手剣)", 0, true)]
+    [InlineData(210438, "ナゾの袋(ピッケル)", 0, true)]
+    [InlineData(190049, "rank6武器BOX", 6, false)]
+    [InlineData(299999, "ナゾの袋ランク7(杖)", 7, false)]
+    [InlineData(299998, "謎の箱", 0, false)]
+    public void Item_rank_resolver_handles_fixed_dynamic_and_named_items(
+        long itemId,
+        string name,
+        int expectedRank,
+        bool expectedDynamic
+    )
+    {
+        (int rank, bool isDynamic) = NetherItemRankResolver.Resolve(itemId, name);
+        Assert.Equal(expectedRank, rank);
+        Assert.Equal(expectedDynamic, isDynamic);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(8)]
+    public void Policy_rejects_invalid_minimum_equipment_rank(int minRank)
+    {
+        NetherBattleDropProbeReport report = NetherBattleDropProbe.Parse(OneEnemyDrop(3));
+        var masterItems = new Dictionary<long, NetherItemMasterInfo>
+        {
+            [210021] = new(91, 3, NetherWeaponType.Staff, EquipmentRank: 3),
+        };
+
+        NetherBattleDropEvaluation evaluation = NetherBattleAutoSLPolicy.Evaluate(
+            report,
+            masterItems,
+            NetherSlTarget.Gold,
+            minimumEquipmentRank: minRank
+        );
+
+        Assert.False(evaluation.ShouldRetry);
+        Assert.Equal($"invalid-nether-min-equipment-rank:{minRank}", evaluation.Error);
+    }
+
+    [Fact]
+    public void Policy_requires_equipment_only_when_minimum_equipment_rank_is_enabled()
+    {
+        NetherBattleDropProbeReport report = NetherBattleDropProbe.Parse(OneEnemyDrop(3));
+
+        NetherBattleDropEvaluation evaluation = NetherBattleAutoSLPolicy.Evaluate(
+            report,
+            new Dictionary<long, NetherItemMasterInfo>(),
+            NetherSlTarget.Gold,
+            equipmentOnly: false,
+            minimumEquipmentRank: 6
+        );
+
+        Assert.False(evaluation.ShouldRetry);
+        Assert.Equal("nether-min-rank-requires-equipment-only", evaluation.Error);
+    }
+
+    [Fact]
+    public void Policy_rejects_invalid_weapon_type_bitmask_above_accessory()
+    {
+        NetherBattleDropProbeReport report = NetherBattleDropProbe.Parse(OneEnemyDrop(3));
+        var masterItems = new Dictionary<long, NetherItemMasterInfo>
+        {
+            [210021] = new(91, 3, NetherWeaponType.Staff),
+        };
+        var invalidMask = (NetherWeaponTypeFilter)(1 << 12);
+
+        NetherBattleDropEvaluation evaluation = NetherBattleAutoSLPolicy.Evaluate(
+            report,
+            masterItems,
+            NetherSlTarget.Gold,
+            weaponTypes: invalidMask
+        );
+
+        Assert.False(evaluation.ShouldRetry);
+        Assert.Equal($"invalid-nether-weapon-types:{(int)invalidMask}", evaluation.Error);
+    }
+
+    [Theory]
+    [InlineData(NetherQuestScope.Nether2, 5, false)]
+    [InlineData(NetherQuestScope.Nether2, 6, false)]
+    [InlineData(NetherQuestScope.Nether2, 7, true)]
+    [InlineData(NetherQuestScope.Nether1, 5, true)]
+    [InlineData(NetherQuestScope.Nether1, 6, true)]
+    [InlineData(NetherQuestScope.Unknown, 5, true)]
+    public void Policy_evaluates_dynamic_nether2_bag_by_scope_and_min_rank(
+        NetherQuestScope scope,
+        int minRank,
+        bool shouldRetry
+    )
+    {
+        const string dynamicDrop = """
+            {
+              "enemies": [{ "sid": 1, "drops": [11] }],
+              "drops": [
+                { "sid": 11, "content_type": 31, "content_id": 210421, "amount": 1, "rarity_level": 3, "is_rare_drop": 0 }
+              ]
+            }
+            """;
+        NetherBattleDropProbeReport report = NetherBattleDropProbe.Parse(dynamicDrop);
+        var masterItems = new Dictionary<long, NetherItemMasterInfo>
+        {
+            [210421] = new(91, 3, NetherWeaponType.OneHandSword, EquipmentRank: 0, IsDynamicNether2Bag: true, IsEquipmentBag: true),
+        };
+
+        NetherBattleDropEvaluation evaluation = NetherBattleAutoSLPolicy.Evaluate(
+            report,
+            masterItems,
+            NetherSlTarget.Gold,
+            minimumEquipmentRank: minRank,
+            questScope: scope
+        );
+
+        Assert.Equal(string.Empty, evaluation.Error);
+        Assert.Equal(shouldRetry, evaluation.ShouldRetry);
+    }
+
+    [Fact]
+    public void Policy_filters_fixed_rank_bags_and_box190049_without_weapon_type_error()
+    {
+        const string drops = """
+            {
+              "enemies": [{ "sid": 1, "drops": [11, 12] }],
+              "drops": [
+                { "sid": 11, "content_type": 31, "content_id": 210221, "amount": 1, "rarity_level": 3, "is_rare_drop": 0 },
+                { "sid": 12, "content_type": 30, "content_id": 190049, "amount": 1, "rarity_level": 3, "is_rare_drop": 0 }
+              ]
+            }
+            """;
+        NetherBattleDropProbeReport report = NetherBattleDropProbe.Parse(drops);
+        var masterItems = new Dictionary<long, NetherItemMasterInfo>
+        {
+            [210221] = new(91, 3, NetherWeaponType.OneHandSword, EquipmentRank: 5, IsDynamicNether2Bag: false, IsEquipmentBag: true),
+            [190049] = new(91, 3, NetherWeaponType.Unknown, EquipmentRank: 6, IsDynamicNether2Bag: false, IsEquipmentBag: false),
+        };
+
+        NetherBattleDropEvaluation anyWeapon = NetherBattleAutoSLPolicy.Evaluate(
+            report,
+            masterItems,
+            NetherSlTarget.Gold,
+            weaponTypes: NetherWeaponTypeFilter.Any,
+            minimumEquipmentRank: 6,
+            questScope: NetherQuestScope.Nether2
+        );
+        Assert.Equal(string.Empty, anyWeapon.Error);
+        Assert.False(anyWeapon.ShouldRetry);
+        Assert.Equal(190049, Assert.Single(anyWeapon.Targets).Drop.ContentId);
+
+        NetherBattleDropEvaluation staffOnly = NetherBattleAutoSLPolicy.Evaluate(
+            report,
+            masterItems,
+            NetherSlTarget.Gold,
+            weaponTypes: NetherWeaponTypeFilter.Staff,
+            minimumEquipmentRank: 6,
+            questScope: NetherQuestScope.Nether2
+        );
+        Assert.Equal(string.Empty, staffOnly.Error);
+        Assert.True(staffOnly.ShouldRetry);
+        Assert.Empty(staffOnly.Targets);
+
+        NetherBattleDropEvaluation rank7 = NetherBattleAutoSLPolicy.Evaluate(
+            report,
+            masterItems,
+            NetherSlTarget.Gold,
+            weaponTypes: NetherWeaponTypeFilter.Any,
+            minimumEquipmentRank: 7,
+            questScope: NetherQuestScope.Nether2
+        );
+        Assert.Equal(string.Empty, rank7.Error);
+        Assert.True(rank7.ShouldRetry);
+    }
+
+    [Theory]
+    [InlineData(30, 190049, false, 6, 3, true)]
+    [InlineData(31, 210421, true, 0, 3, true)]
+    [InlineData(31, 210221, true, 5, 2, false)]
+    public void Policy_type91_in_preserve_list_falls_through_under_and_mode(
+        int contentType,
+        long contentId,
+        bool isEquipmentBag,
+        int equipmentRank,
+        int rarity,
+        bool expectedMatched
+    )
+    {
+        string json = $$"""
+            {
+              "enemies": [{ "sid": 1, "drops": [11] }],
+              "drops": [
+                { "sid": 11, "content_type": {{contentType}}, "content_id": {{contentId}}, "amount": 1, "rarity_level": {{rarity}}, "is_rare_drop": 0 }
+              ]
+            }
+            """;
+        NetherBattleDropProbeReport report = NetherBattleDropProbe.Parse(json);
+        var masterItems = new Dictionary<long, NetherItemMasterInfo>
+        {
+            [contentId] = new(
+                91,
+                rarity,
+                isEquipmentBag ? NetherWeaponType.OneHandSword : NetherWeaponType.Unknown,
+                equipmentRank,
+                IsDynamicNether2Bag: contentId == 210421,
+                IsEquipmentBag: isEquipmentBag
+            ),
+        };
+
+        NetherBattleDropEvaluation evaluation = NetherBattleAutoSLPolicy.Evaluate(
+            report,
+            masterItems,
+            NetherSlTarget.Gold,
+            equipmentOnly: true,
+            preserveMode: NetherPreserveMode.AND,
+            preservedItemIds: new HashSet<long> { contentId },
+            weaponTypes: NetherWeaponTypeFilter.Any,
+            minimumEquipmentRank: 6,
+            questScope: NetherQuestScope.Nether2
+        );
+
+        Assert.Equal(string.Empty, evaluation.Error);
+        Assert.Equal(expectedMatched, evaluation.StopConditionMatched);
+        Assert.Equal(!expectedMatched, evaluation.ShouldRetry);
+        Assert.Equal(1, evaluation.PreservedItemTargetCount);
+        Assert.Equal(expectedMatched ? 1 : 0, evaluation.EquipmentTargetCount);
+    }
+
+    [Theory]
+    [InlineData(NetherWeaponType.Mail, NetherWeaponTypeFilter.Mail, false)]
+    [InlineData(NetherWeaponType.Cloak, NetherWeaponTypeFilter.Cloak, false)]
+    [InlineData(NetherWeaponType.WorkWear, NetherWeaponTypeFilter.WorkWear, false)]
+    [InlineData(NetherWeaponType.Accessory, NetherWeaponTypeFilter.Accessory, false)]
+    [InlineData(NetherWeaponType.Mail, NetherWeaponTypeFilter.Accessory, true)]
+    public void Policy_supports_armor_and_accessory_equipment_type_filters(
+        NetherWeaponType itemType,
+        NetherWeaponTypeFilter filter,
+        bool shouldRetry
+    )
+    {
+        NetherBattleDropProbeReport report = NetherBattleDropProbe.Parse(OneEnemyDrop(3));
+        var masterItems = new Dictionary<long, NetherItemMasterInfo>
+        {
+            [210021] = new(91, 3, itemType),
+        };
+
+        NetherBattleDropEvaluation evaluation = NetherBattleAutoSLPolicy.Evaluate(
+            report,
+            masterItems,
+            NetherSlTarget.Gold,
+            weaponTypes: filter
+        );
+
+        Assert.Equal(string.Empty, evaluation.Error);
+        Assert.Equal(shouldRetry, evaluation.ShouldRetry);
     }
 
     private static string OneEnemyDrop(int rarity) => $$"""

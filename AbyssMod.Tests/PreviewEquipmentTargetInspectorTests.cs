@@ -375,4 +375,33 @@ public sealed class PreviewEquipmentTargetInspectorTests
         Assert.Equal("OpenContentDetailPopupAsync", binding.MethodName);
         Assert.Equal("Project.Outgame.UI.DropThumbnailModel", binding.ParameterTypeName);
     }
+
+    [Fact]
+    public void Resolved_snapshot_lists_rank_six_and_seven_family_members()
+    {
+        var index = new NormalEquipmentMasterIndex(
+            [
+                new(70, 91010540, 101, 5, 4, "Test Blade"),
+                new(70, 91010640, 101, 6, 4, "Test Blade"),
+                new(70, 91010740, 101, 7, 4, "Test Blade"),
+            ]
+        );
+        var snapshot = new PreviewEquipmentTargetSnapshot(
+            70,
+            91010640,
+            "Test Blade",
+            101,
+            6,
+            [4],
+            index
+        );
+
+        Assert.Equal("Weapon:91010640+", snapshot.RecommendedToken);
+        Assert.Equal(
+            "Weapon:91010640+\nTest Blade | Rank 6+\n接受: R6=91010640, R7=91010740",
+            snapshot.ToastBody
+        );
+        Assert.Contains("minimumRank=6", snapshot.LogFields);
+        Assert.Contains("members=R6:91010640|R7:91010740", snapshot.LogFields);
+    }
 }

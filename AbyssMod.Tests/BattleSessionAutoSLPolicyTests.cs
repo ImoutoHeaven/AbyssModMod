@@ -510,6 +510,52 @@ public class BattleSessionAutoSLPolicyTests
         Assert.Equal("missing-normal-family-anchor:Armor:23010440+", evaluation.Error);
     }
 
+    [Theory]
+    [InlineData(70, 91010540L, "Weapon:91010640+", true)]
+    [InlineData(70, 91010640L, "Weapon:91010640+", false)]
+    [InlineData(70, 91010740L, "Weapon:91010640+", false)]
+    [InlineData(80, 92010540L, "Armor:92010640+", true)]
+    [InlineData(80, 92010640L, "Armor:92010640+", false)]
+    [InlineData(80, 92010740L, "Armor:92010640+", false)]
+    [InlineData(90, 93010640L, "Accessory:93010740+", true)]
+    [InlineData(90, 93010740L, "Accessory:93010740+", false)]
+    public void Family_target_supports_rank_six_and_seven_normal_drops(
+        int contentType,
+        long contentId,
+        string exactTargets,
+        bool shouldRetry
+    )
+    {
+        var index = new NormalEquipmentMasterIndex(
+            [
+                new(70, 91010540, 101, 5, 4, "Weapon R5"),
+                new(70, 91010640, 101, 6, 4, "Weapon R6"),
+                new(70, 91010740, 101, 7, 4, "Weapon R7"),
+                new(80, 92010540, 3004, 5, 4, "Armor R5"),
+                new(80, 92010640, 3004, 6, 4, "Armor R6"),
+                new(80, 92010740, 3004, 7, 4, "Armor R7"),
+                new(90, 93010640, 4001, 6, 4, "Accessory R6"),
+                new(90, 93010740, 4001, 7, 4, "Accessory R7"),
+            ]
+        );
+        var report = new BattleDropProbeReport(
+            [new BattleDropItem(1, contentType, contentId, 1, 4, true)],
+            1
+        );
+
+        BattleSessionDropEvaluation evaluation = BattleSessionAutoSLPolicy.EvaluateNormal(
+            report,
+            BattleSessionAutoSLStopMode.IsRare,
+            BattleSessionDropRarity.Gold,
+            BattleSessionNormalContentTypeFilter.Any,
+            exactTargets,
+            index
+        );
+
+        Assert.Equal(string.Empty, evaluation.Error);
+        Assert.Equal(shouldRetry, evaluation.ShouldRetry);
+    }
+
     private static NormalEquipmentMasterIndex ForestCloakIndex() => new(
         [
             new(80, 23010340, 3004, 3, 4, "森林披风"),

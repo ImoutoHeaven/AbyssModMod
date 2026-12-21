@@ -80,6 +80,35 @@ public sealed class NormalEquipmentMasterCatalogTests
         );
     }
 
+    [Theory]
+    [InlineData(70, 91010540L, 91010640L, 91010740L, 101)]
+    [InlineData(80, 92010540L, 92010640L, 92010740L, 3004)]
+    [InlineData(90, 93010540L, 93010640L, 93010740L, 4001)]
+    public void Equipment_family_supports_rank_six_and_seven_at_or_above_matching(
+        int contentType,
+        long rank5Id,
+        long rank6Id,
+        long rank7Id,
+        long groupNo
+    )
+    {
+        var index = new NormalEquipmentMasterIndex(
+            [
+                new(contentType, rank5Id, groupNo, 5, 4, "Test R5"),
+                new(contentType, rank6Id, groupNo, 6, 4, "Test R6"),
+                new(contentType, rank7Id, groupNo, 7, 4, "Test R7"),
+            ]
+        );
+
+        Assert.True(index.TryGet(contentType, rank6Id, out NormalEquipmentMasterInfo anchor));
+        Assert.Equal(
+            [rank6Id, rank7Id],
+            index.FindFamilyAtOrAbove(anchor).Select(item => item.ContentId)
+        );
+        Assert.False(index.IsSameFamilyAtOrAbove(anchor, new(contentType, rank5Id, groupNo, 5, 4, "Test R5")));
+        Assert.True(index.IsSameFamilyAtOrAbove(anchor, new(contentType, rank7Id, groupNo, 7, 4, "Test R7")));
+    }
+
     private static NormalEquipmentMasterInfo Armor(
         long id,
         long groupNo,

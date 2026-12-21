@@ -177,12 +177,18 @@ Nether 採用分層策略，不使用單一全局截止條件；普通戰、強�
 
 | 配置項 | 預設值 | 說明 |
 | ------ | ------ | ---- |
-| `NetherBattleStrategy` | `1-49=Off;50-*=Gold` | 普通戰（Battle）的樓層策略 |
-| `NetherMiniBossStrategy` | `1-49=Off;50-*=Gold` | 強敵（MiniBoss）的樓層策略 |
-| `NetherBossStrategy` | `1-49=Off;50-99=Gold;100-*=Red` | 每段 Boss 的樓層策略 |
-| `NetherEquipmentOnly` | `true` | 只接受經 `MItems` 驗證為 Nether 裝備袋（type 91）的目標 |
+| `NetherBattleStrategy` | `1-49=Off;50-*=Gold` | Nether1（`BattleQuestType=110`）普通戰／事件／輪盤／貪欲祭壇的樓層策略 |
+| `NetherMiniBossStrategy` | `1-49=Off;50-*=Gold` | Nether1 強敵（MiniBoss）的樓層策略 |
+| `NetherBossStrategy` | `1-49=Off;50-99=Gold;100-*=Red` | Nether1 每段 Boss 的樓層策略 |
+| `Nether2BattleStrategy` | `1-*=Gold` | Nether2（`BattleQuestType=111`）普通戰／事件／輪盤／貪欲祭壇的樓層策略 |
+| `Nether2MiniBossStrategy` | `1-*=Gold` | Nether2 強敵（MiniBoss）的樓層策略 |
+| `Nether2BossStrategy` | `1-29=Gold;30-*=Red` | Nether2 Boss 的樓層策略 |
+| `NetherMinimumEquipmentRank` | `0` | Nether1 裝備袋最低 Rank 過濾（`0` 停用，範圍 `0..7`；非 `0` 時需 `NetherEquipmentOnly=true`） |
+| `Nether2MinimumEquipmentRank` | `0` | Nether2 裝備袋最低 Rank 過濾（`0` 停用，範圍 `0..7`；`2104xx` 動態袋於 Nether2 且 `<=6` 時命中） |
+| `NetherEquipmentOnly` | `true` | 只接受經 `MItems` 驗證為 `type=91` 的裝備袋或 BOX |
+| `NetherWeaponTypes` | `Any` | 裝備袋類型多選過濾（支援 8 種武器及 `Mail`、`Cloak`、`WorkWear`、`Accessory`；非裝備袋 BOX 跳過） |
 | `NetherPreserveMode` | `AND` | 白名單與裝備目標的組合方式：`AND` 或 `OR` |
-| `NetherPreserveItemIds` | 空 | type 90 物品 ID 白名單；空值表示停用保留分支 |
+| `NetherPreserveItemIds` | 空 | `type=90` 或 `91` 物品 ID 白名單（接受 `content_type=30/31`）；空值表示停用保留分支 |
 
 策略語法為 `selector=target`，多段以分號分隔：
 
@@ -217,7 +223,7 @@ Nether 金袋通常是 `rarity_level=Gold(3)`，但 `is_rare_drop` 仍可能為 
 
 `NetherPreserveMode = AND` 要求同一次響應同時包含裝備目標和至少一個白名單物品；`OR` 接受任一類。白名單留空時保留分支停用，組合模式不生效，仍只按裝備策略判斷。
 
-例如保留全部深部調查素材：`NetherPreserveItemIds = 200003,200004,200005,200006`。白名單只識別 `content_type=31` 且 `MItems.type=90` 的敵人掉落；無效 ID、非 type 90 ID 或主資料缺失會記錄 `accept-error` 並放行當前響應。
+例如保留全部深部調查素材：`NetherPreserveItemIds = 200003,200004,200005,200006`。白名單識別 `content_type=30/31` 且 `MItems.type=90/91` 的敵人掉落；`type=91` 命中後會繼續參與裝備目標評估，可在 `NetherPreserveMode = AND` 下同時滿足兩側。無效 ID、非 `type=90/91` ID 或主資料缺失會記錄 `accept-error` 並放行當前響應。
 
 ### `[Translation]`
 

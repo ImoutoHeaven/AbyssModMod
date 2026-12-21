@@ -35,6 +35,8 @@ public class NetherFloorStrategyTests
     [InlineData(2, NetherEncounterKind.Boss)]
     [InlineData(3, NetherEncounterKind.MiniBoss)]
     [InlineData(4, NetherEncounterKind.Battle)]
+    [InlineData(9, NetherEncounterKind.Battle)]
+    [InlineData(10, NetherEncounterKind.Battle)]
     [InlineData(0, NetherEncounterKind.Unknown)]
     [InlineData(8, NetherEncounterKind.Unknown)]
     public void Classify_maps_raw_floor_types(int rawType, NetherEncounterKind expected)
@@ -191,6 +193,81 @@ public class NetherFloorStrategyTests
         Assert.Equal(reason, decision.Reason);
         Assert.Equal(NetherAttemptLogLevel.Warning, context.Level);
         Assert.Equal("200003", context.RawPreserveItemIds);
+    }
+
+    [Theory]
+    [InlineData(110, NetherQuestScope.Nether1)]
+    [InlineData(111, NetherQuestScope.Nether2)]
+    [InlineData(0, NetherQuestScope.Unknown)]
+    [InlineData(99, NetherQuestScope.Unknown)]
+    public void Quest_scope_classifier_maps_battle_quest_types(int questType, NetherQuestScope expected)
+    {
+        Assert.Equal(expected, NetherQuestScopeClassifier.Classify(questType));
+    }
+
+    [Theory]
+    [InlineData(1, 1, NetherSlTarget.Gold, "Nether2BattleStrategy")]
+    [InlineData(9, 10, NetherSlTarget.Gold, "Nether2BattleStrategy")]
+    [InlineData(10, 29, NetherSlTarget.Gold, "Nether2BattleStrategy")]
+    [InlineData(3, 15, NetherSlTarget.Gold, "Nether2MiniBossStrategy")]
+    [InlineData(2, 10, NetherSlTarget.Gold, "Nether2BossStrategy")]
+    [InlineData(2, 29, NetherSlTarget.Gold, "Nether2BossStrategy")]
+    [InlineData(2, 30, NetherSlTarget.Red, "Nether2BossStrategy")]
+    public void Runtime_decision_uses_nether2_defaults_and_config_keys(
+        int rawType,
+        int floor,
+        NetherSlTarget expectedTarget,
+        string expectedKey
+    )
+    {
+        NetherRuntimeDecision decision = NetherRuntimeDecisionEngine.Resolve(
+            NetherQuestScope.Nether2,
+            rawType,
+            floor,
+            NetherStrategySettings.Default,
+            NetherStrategySettings.DefaultNether2
+        );
+
+        Assert.Equal(NetherRuntimeDecisionKind.Evaluate, decision.Kind);
+        Assert.Equal(expectedTarget, decision.Target);
+        Assert.Equal(expectedKey, decision.ConfigKey);
+    }
+
+    [Fact]
+    public void Runtime_decision_routes_nether1_and_nether2_independently()
+    {
+        var nether1 = new NetherStrategySettings("*=Silver", "*=Silver", "*=Silver");
+        var nether2 = new NetherStrategySettings("*=Gold", "*=Purple", "*=Red");
+
+        NetherRuntimeDecision d1 = NetherRuntimeDecisionEngine.Resolve(
+            NetherQuestScope.Nether1, 9, 5, nether1, nether2
+        );
+        NetherRuntimeDecision d2 = NetherRuntimeDecisionEngine.Resolve(
+            NetherQuestScope.Nether2, 10, 5, nether1, nether2
+        );
+
+        Assert.Equal("NetherBattleStrategy", d1.ConfigKey);
+        Assert.Equal(NetherSlTarget.Silver, d1.Target);
+        Assert.Equal("Nether2BattleStrategy", d2.ConfigKey);
+        Assert.Equal(NetherSlTarget.Gold, d2.Target);
+    }
+
+    [Fact]
+    public void Runtime_decision_bypasses_unknown_quest_scope_with_warning()
+    {
+        NetherRuntimeDecision decision = NetherRuntimeDecisionEngine.Resolve(
+            NetherQuestScope.Unknown,
+            1,
+            10,
+            NetherStrategySettings.Default,
+            NetherStrategySettings.DefaultNether2
+        );
+        NetherAttemptLogContext context = new(string.Empty, NetherPreserveMode.AND, decision);
+
+        Assert.Equal(NetherRuntimeDecisionKind.AcceptOff, decision.Kind);
+        Assert.Equal("unknown-nether-quest-type", decision.Reason);
+        Assert.Equal(NetherEncounterKind.Battle, decision.EncounterKind);
+        Assert.Equal(NetherAttemptLogLevel.Warning, context.Level);
     }
 
     public static IEnumerable<object[]> DefaultMatrix => new[]
