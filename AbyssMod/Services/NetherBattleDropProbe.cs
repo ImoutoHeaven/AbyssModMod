@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace AbyssMod.Services;
 
@@ -19,6 +20,10 @@ public enum NetherWeaponType
     Staff = 6,
     Grimoire = 7,
     Pickel = 8,
+    Mail = 9,
+    Cloak = 10,
+    WorkWear = 11,
+    Accessory = 12,
 }
 
 [Flags]
@@ -33,13 +38,55 @@ public enum NetherWeaponTypeFilter
     Staff = 1 << 5,
     Grimoire = 1 << 6,
     Pickel = 1 << 7,
+    Mail = 1 << 8,
+    Cloak = 1 << 9,
+    WorkWear = 1 << 10,
+    Accessory = 1 << 11,
 }
 
 public readonly record struct NetherItemMasterInfo(
     long ItemType,
     int ContentRarity,
-    NetherWeaponType WeaponType = NetherWeaponType.Unknown
+    NetherWeaponType WeaponType = NetherWeaponType.Unknown,
+    int EquipmentRank = 0,
+    bool IsDynamicNether2Bag = false,
+    bool IsEquipmentBag = true
 );
+
+public static class NetherItemRankResolver
+{
+    private static readonly Regex ExplicitRankRegex = new(
+        @"ランク([1-9])|(?i:rank)\s*([1-9])",
+        RegexOptions.CultureInvariant
+    );
+
+    public static (int EquipmentRank, bool IsDynamicNether2Bag) Resolve(long itemId, string? name)
+    {
+        if (itemId is >= 210001 and <= 210038)
+            return (3, false);
+        if (itemId is >= 210101 and <= 210138)
+            return (4, false);
+        if (itemId is >= 210201 and <= 210238)
+            return (5, false);
+        if (itemId is >= 210301 and <= 210338)
+            return (5, false);
+        if (itemId is >= 210401 and <= 210438)
+            return (0, true);
+
+        if (!string.IsNullOrEmpty(name))
+        {
+            Match match = ExplicitRankRegex.Match(name);
+            if (match.Success)
+            {
+                string digit = match.Groups[1].Success ? match.Groups[1].Value : match.Groups[2].Value;
+                if (int.TryParse(digit, NumberStyles.None, CultureInfo.InvariantCulture, out int rank))
+                    return (rank, false);
+            }
+        }
+
+        return (0, false);
+    }
+}
 
 public enum NetherTargetReason
 {
@@ -299,6 +346,7 @@ public sealed class NetherBattleDropEvaluation
 
 public static class NetherBattleAutoSLPolicy
 {
+    public const int BoxItemContentType = 30;
     public const int NetherItemContentType = 31;
     public const int NetherInventoryItemType = 90;
     public const int NetherEquipmentItemType = 91;
@@ -312,7 +360,9 @@ public static class NetherBattleAutoSLPolicy
         bool equipmentOnly = true,
         NetherPreserveMode preserveMode = NetherPreserveMode.AND,
         HashSet<long>? preservedItemIds = null,
-        NetherWeaponTypeFilter weaponTypes = NetherWeaponTypeFilter.Any
+        NetherWeaponTypeFilter weaponTypes = NetherWeaponTypeFilter.Any,
+        int minimumEquipmentRank = 0,
+        NetherQuestScope questScope = NetherQuestScope.Nether1
     )
     {
         if (report.Error.Length != 0)
@@ -323,6 +373,10 @@ public static class NetherBattleAutoSLPolicy
             return Error($"invalid-nether-weapon-types:{(int)weaponTypes}");
         if (weaponTypes != NetherWeaponTypeFilter.Any && !equipmentOnly)
             return Error("nether-weapon-types-require-equipment-only");
+        if (minimumEquipmentRank is < 0 or > 7)
+            return Error($"invalid-nether-min-equipment-rank:{minimumEquipmentRank}");
+        if (minimumEquipmentRank > 0 && !equipmentOnly)
+            return Error("nether-min-rank-requires-equipment-only");
         bool hasPreserveRules = preservedItemIds != null && preservedItemIds.Count > 0;
         if (hasPreserveRules && !Enum.IsDefined(typeof(NetherPreserveMode), preserveMode))
             return Error($"unsupported-preserve-mode:{(int)preserveMode}");
@@ -336,7 +390,7 @@ public static class NetherBattleAutoSLPolicy
             {
                 if (!masterItems!.TryGetValue(itemId, out NetherItemMasterInfo preserveMaster))
                     return Error($"unknown-preserve-item-id:{itemId}");
-                if (preserveMaster.ItemType != NetherInventoryItemType)
+                if (preserveMaster.ItemType is not (NetherInventoryItemType or NetherEquipmentItemType))
                     return Error(
                         $"preserve-item-type-mismatch:{itemId}:{preserveMaster.ItemType}"
                     );
@@ -356,7 +410,7 @@ public static class NetherBattleAutoSLPolicy
             {
                 if (!hasMaster)
                     return Error($"unresolved-preserve-item-master:{item.ContentId}");
-                if (item.ContentType != NetherItemContentType)
+                if (item.ContentType is not (BoxItemContentType or NetherItemContentType))
                     return Error(
                         $"preserve-content-type-mismatch:{item.ContentId}:{item.ContentType}"
                     );
@@ -371,7 +425,8 @@ public static class NetherBattleAutoSLPolicy
                     )
                 );
                 preservedItemMatched = true;
-                continue;
+                if (master.ItemType == NetherInventoryItemType)
+                    continue;
             }
 
             if (equipmentOnly && !hasMaster)
@@ -386,15 +441,25 @@ public static class NetherBattleAutoSLPolicy
                 if (master.ItemType != NetherEquipmentItemType)
                     continue;
 
-                if (item.ContentType != NetherItemContentType)
+                if (item.ContentType != NetherItemContentType
+                    && !(item.ContentType == BoxItemContentType && !master.IsEquipmentBag))
                     return Error($"content-type-mismatch:{item.ContentId}:{item.ContentType}");
                 if (weaponTypes != NetherWeaponTypeFilter.Any)
                 {
+                    if (!master.IsEquipmentBag)
+                        continue;
+
                     NetherWeaponTypeFilter itemWeaponType = ToWeaponTypeFilter(master.WeaponType);
                     if (itemWeaponType == NetherWeaponTypeFilter.Any)
                         return Error($"unresolved-nether-equipment-type:{item.ContentId}");
                     if ((weaponTypes & itemWeaponType) == NetherWeaponTypeFilter.Any)
                         continue;
+                }
+
+                if (minimumEquipmentRank > 0
+                    && !MatchesMinimumEquipmentRank(master, minimumEquipmentRank, questScope))
+                {
+                    continue;
                 }
             }
 
@@ -450,6 +515,20 @@ public static class NetherBattleAutoSLPolicy
         return new NetherBattleDropEvaluation(targets, stopConditionMatched);
     }
 
+    // shortcut: 2104xx bags roll Rank 5 or Rank 6 server-side per Nether2 difficulty; Nether2MinimumEquipmentRank=6 selects 2104xx (and any fixed Rank>=6 item) while excluding fixed Rank 3-5 bags 2100xx..2103xx. Upgrade if the server splits Rank 6/7 bags into dedicated fixed-rank MItems IDs.
+    private static bool MatchesMinimumEquipmentRank(
+        NetherItemMasterInfo master,
+        int minimumEquipmentRank,
+        NetherQuestScope questScope
+    )
+    {
+        if (master.EquipmentRank > 0)
+            return master.EquipmentRank >= minimumEquipmentRank;
+        if (master.IsDynamicNether2Bag)
+            return questScope == NetherQuestScope.Nether2 && minimumEquipmentRank <= 6;
+        return false;
+    }
+
     private const NetherWeaponTypeFilter AllWeaponTypes =
         NetherWeaponTypeFilter.OneHandSword
         | NetherWeaponTypeFilter.GreatSword
@@ -458,7 +537,11 @@ public static class NetherBattleAutoSLPolicy
         | NetherWeaponTypeFilter.Gun
         | NetherWeaponTypeFilter.Staff
         | NetherWeaponTypeFilter.Grimoire
-        | NetherWeaponTypeFilter.Pickel;
+        | NetherWeaponTypeFilter.Pickel
+        | NetherWeaponTypeFilter.Mail
+        | NetherWeaponTypeFilter.Cloak
+        | NetherWeaponTypeFilter.WorkWear
+        | NetherWeaponTypeFilter.Accessory;
 
     private static bool IsValidWeaponTypeFilter(NetherWeaponTypeFilter weaponTypes) =>
         (weaponTypes & ~AllWeaponTypes) == NetherWeaponTypeFilter.Any;
@@ -474,6 +557,10 @@ public static class NetherBattleAutoSLPolicy
             NetherWeaponType.Staff => NetherWeaponTypeFilter.Staff,
             NetherWeaponType.Grimoire => NetherWeaponTypeFilter.Grimoire,
             NetherWeaponType.Pickel => NetherWeaponTypeFilter.Pickel,
+            NetherWeaponType.Mail => NetherWeaponTypeFilter.Mail,
+            NetherWeaponType.Cloak => NetherWeaponTypeFilter.Cloak,
+            NetherWeaponType.WorkWear => NetherWeaponTypeFilter.WorkWear,
+            NetherWeaponType.Accessory => NetherWeaponTypeFilter.Accessory,
             _ => NetherWeaponTypeFilter.Any,
         };
 
