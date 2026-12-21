@@ -306,7 +306,7 @@ namespace AbyssMod
                     + "- false：跳过装备袋分类，任意敌人掉落均可按所选策略目标命中。\n"
                     + "普通袋实测可能是掉落 rarity_level=0、MItems.rarity=1/2，"
                     + "所以未命中所选策略目标前不会因二者不同而报错。\n"
-                    + "NetherPreserveItemIds 是独立的 type=90 白名单分支，"
+                    + "NetherPreserveItemIds 是独立的 type=90/91 白名单分支，"
                     + "由 NetherPreserveMode 决定如何与装备目标组合。"
             );
             BattleSessionAutoSLNetherWeaponTypes = Plugin.ConfigFile.Bind(

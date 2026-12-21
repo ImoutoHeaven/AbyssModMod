@@ -828,6 +828,9 @@ public class NetherBattleDropProbeTests
     [InlineData(210438, "ナゾの袋(ピッケル)", 0, true)]
     [InlineData(190049, "rank6武器BOX", 6, false)]
     [InlineData(299999, "ナゾの袋ランク7(杖)", 7, false)]
+    [InlineData(299997, "ナゾの袋ランク10(杖)", 0, false)]
+    [InlineData(299996, "rank10武器BOX", 0, false)]
+    [InlineData(299995, "prank6武器BOX", 0, false)]
     [InlineData(299998, "謎の箱", 0, false)]
     public void Item_rank_resolver_handles_fixed_dynamic_and_named_items(
         long itemId,

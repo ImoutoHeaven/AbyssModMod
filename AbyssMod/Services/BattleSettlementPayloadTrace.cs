@@ -37,8 +37,12 @@ public static class BattleSettlementPayloadTrace
             rootBySid[item.Sid] = item;
 
         var targetSids = new List<long>(targets.Count);
+        var seenTargetSids = new HashSet<long>();
         foreach (BattleDropItem target in targets)
-            targetSids.Add(target.Sid);
+        {
+            if (seenTargetSids.Add(target.Sid))
+                targetSids.Add(target.Sid);
+        }
 
         bool isExploration = mode == "exploration" || mode == "idle-exploration";
         ExplorationStageDropAnalysis dropAnalysis = isExploration

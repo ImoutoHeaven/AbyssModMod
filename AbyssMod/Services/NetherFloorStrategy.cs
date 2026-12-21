@@ -404,14 +404,12 @@ public static class NetherRuntimeDecisionEngine
         NetherStrategySettings settings = questScope == NetherQuestScope.Nether2
             ? nether2Settings
             : nether1Settings;
-        (string configKey, string? strategyText) = (questScope, encounterKind) switch
+        string prefix = questScope == NetherQuestScope.Nether2 ? "Nether2" : "Nether";
+        (string configKey, string? strategyText) = encounterKind switch
         {
-            (NetherQuestScope.Nether2, NetherEncounterKind.Battle) => ("Nether2BattleStrategy", settings.BattleStrategy),
-            (NetherQuestScope.Nether2, NetherEncounterKind.MiniBoss) => ("Nether2MiniBossStrategy", settings.MiniBossStrategy),
-            (NetherQuestScope.Nether2, NetherEncounterKind.Boss) => ("Nether2BossStrategy", settings.BossStrategy),
-            (_, NetherEncounterKind.Battle) => ("NetherBattleStrategy", settings.BattleStrategy),
-            (_, NetherEncounterKind.MiniBoss) => ("NetherMiniBossStrategy", settings.MiniBossStrategy),
-            (_, NetherEncounterKind.Boss) => ("NetherBossStrategy", settings.BossStrategy),
+            NetherEncounterKind.Battle => ($"{prefix}BattleStrategy", settings.BattleStrategy),
+            NetherEncounterKind.MiniBoss => ($"{prefix}MiniBossStrategy", settings.MiniBossStrategy),
+            NetherEncounterKind.Boss => ($"{prefix}BossStrategy", settings.BossStrategy),
             _ => ("none", null),
         };
         string rawText = strategyText ?? string.Empty;
