@@ -17,6 +17,26 @@ public enum NetherSlTarget
     UniqueWeapon = 5,
 }
 
+public enum NetherQuestScope
+{
+    Unknown = 0,
+    Nether1 = 1,
+    Nether2 = 2,
+}
+
+public static class NetherQuestScopeClassifier
+{
+    public const int BattleQuestTypeNether1 = 110;
+    public const int BattleQuestTypeNether2 = 111;
+
+    public static NetherQuestScope Classify(int questType) => questType switch
+    {
+        BattleQuestTypeNether1 => NetherQuestScope.Nether1,
+        BattleQuestTypeNether2 => NetherQuestScope.Nether2,
+        _ => NetherQuestScope.Unknown,
+    };
+}
+
 public enum NetherEncounterKind
 {
     Unknown = 0,
@@ -234,6 +254,8 @@ public static class NetherEncounterClassifier
         2 => NetherEncounterKind.Boss,
         3 => NetherEncounterKind.MiniBoss,
         4 => NetherEncounterKind.Battle,
+        9 => NetherEncounterKind.Battle,
+        10 => NetherEncounterKind.Battle,
         _ => NetherEncounterKind.Unknown,
     };
 }
@@ -276,6 +298,13 @@ public static class NetherStrategyDefaults
     public const string Boss = "1-49=Off;50-99=Gold;100-*=Red";
 }
 
+public static class Nether2StrategyDefaults
+{
+    public const string Battle = "1-*=Gold";
+    public const string MiniBoss = "1-*=Gold";
+    public const string Boss = "1-29=Gold;30-*=Red";
+}
+
 public readonly record struct NetherStrategySettings(
     string? BattleStrategy,
     string? MiniBossStrategy,
@@ -286,6 +315,12 @@ public readonly record struct NetherStrategySettings(
         NetherStrategyDefaults.Battle,
         NetherStrategyDefaults.MiniBoss,
         NetherStrategyDefaults.Boss
+    );
+
+    public static NetherStrategySettings DefaultNether2 => new(
+        Nether2StrategyDefaults.Battle,
+        Nether2StrategyDefaults.MiniBoss,
+        Nether2StrategyDefaults.Boss
     );
 }
 
@@ -325,6 +360,7 @@ public readonly record struct NetherAttemptLogContext(
 {
     public NetherAttemptLogLevel Level => Decision.EncounterKind == NetherEncounterKind.Unknown
         || Decision.Reason == "strategy-unmatched"
+        || Decision.Reason == "unknown-nether-quest-type"
         ? NetherAttemptLogLevel.Warning
         : NetherAttemptLogLevel.Info;
 }
@@ -346,18 +382,36 @@ public static class NetherRuntimeDecisionEngine
         int rawFloorType,
         int floorLevel,
         NetherStrategySettings settings
+    ) => Resolve(NetherQuestScope.Nether1, rawFloorType, floorLevel, settings, NetherStrategySettings.DefaultNether2);
+
+    public static NetherRuntimeDecision Resolve(
+        NetherQuestScope questScope,
+        int rawFloorType,
+        int floorLevel,
+        NetherStrategySettings nether1Settings,
+        NetherStrategySettings nether2Settings
     )
     {
         NetherEncounterKind encounterKind = NetherEncounterClassifier.Classify(rawFloorType);
+        if (questScope == NetherQuestScope.Unknown)
+            return Create(NetherRuntimeDecisionKind.AcceptOff, NetherSlTarget.Off, encounterKind, rawFloorType,
+                "none", string.Empty, new NetherFloorStrategyDecision(NetherSlTarget.Off, false, -1, string.Empty), "unknown-nether-quest-type");
+
         if (encounterKind == NetherEncounterKind.Unknown)
             return Create(NetherRuntimeDecisionKind.AcceptOff, NetherSlTarget.Off, encounterKind, rawFloorType,
                 "none", string.Empty, new NetherFloorStrategyDecision(NetherSlTarget.Off, false, -1, string.Empty), "unknown-floor-type");
 
-        (string configKey, string? strategyText) = encounterKind switch
+        NetherStrategySettings settings = questScope == NetherQuestScope.Nether2
+            ? nether2Settings
+            : nether1Settings;
+        (string configKey, string? strategyText) = (questScope, encounterKind) switch
         {
-            NetherEncounterKind.Battle => ("NetherBattleStrategy", settings.BattleStrategy),
-            NetherEncounterKind.MiniBoss => ("NetherMiniBossStrategy", settings.MiniBossStrategy),
-            NetherEncounterKind.Boss => ("NetherBossStrategy", settings.BossStrategy),
+            (NetherQuestScope.Nether2, NetherEncounterKind.Battle) => ("Nether2BattleStrategy", settings.BattleStrategy),
+            (NetherQuestScope.Nether2, NetherEncounterKind.MiniBoss) => ("Nether2MiniBossStrategy", settings.MiniBossStrategy),
+            (NetherQuestScope.Nether2, NetherEncounterKind.Boss) => ("Nether2BossStrategy", settings.BossStrategy),
+            (_, NetherEncounterKind.Battle) => ("NetherBattleStrategy", settings.BattleStrategy),
+            (_, NetherEncounterKind.MiniBoss) => ("NetherMiniBossStrategy", settings.MiniBossStrategy),
+            (_, NetherEncounterKind.Boss) => ("NetherBossStrategy", settings.BossStrategy),
             _ => ("none", null),
         };
         string rawText = strategyText ?? string.Empty;
