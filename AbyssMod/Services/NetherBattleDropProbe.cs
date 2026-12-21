@@ -56,7 +56,7 @@ public readonly record struct NetherItemMasterInfo(
 public static class NetherItemRankResolver
 {
     private static readonly Regex ExplicitRankRegex = new(
-        @"ランク([1-9])(?!\d)|(?i:\brank)\s*([1-9])(?!\d)",
+        @"ランク([1-9])(?!\d)|(?<![A-Za-z])(?i:rank)\s*([1-9])(?!\d)",
         RegexOptions.CultureInvariant
     );
 
