@@ -199,7 +199,7 @@ Nether 採用分層策略，不使用單一全局截止條件；普通戰、強�
 - `Off` 表示該樓層／遭遇完全跳過 SL，直接放行當前響應；同時略過裝備袋與白名單判定。
 - 無效或沒有匹配樓層的策略會 fail-open，記錄錯誤後放行，避免卡死。
 
-預設值採保守策略：1–49 層全部不刷；50 層起普通戰與強敵刷 Gold；Boss 在 50–99 層刷 Gold，100 層起刷 Red。若要讓 50 層前也全部刷 Gold，可改為：
+預設值方面，Nether1（原深淵）採保守策略：1–49 層全部不刷（`1-49=Off`）；50 層起普通戰與強敵刷 Gold（`50-*=Gold`）；Boss 在 50–99 層刷 Gold，100 層起刷 Red（`50-99=Gold;100-*=Red`）。Nether2（新深淵）預設普通戰與強敵為 `1-*=Gold`，Boss 為 `1-29=Gold;30-*=Red`。若要讓 Nether1 在 50 層前也全部刷 Gold，可改為：
 
 ```ini
 [BattleSessionAutoSL.Targets]
@@ -208,7 +208,7 @@ NetherMiniBossStrategy = *=Gold
 NetherBossStrategy = *=Gold;100-*=Red
 ```
 
-Nether 金袋通常是 `rarity_level=Gold(3)`，但 `is_rare_drop` 仍可能為 `false`，因此 Nether 策略直接以袋子 `rarity_level` 判定。`NetherEquipmentOnly=true` 時只接受 `MItems.type=91` 的裝備袋，Gold/Red 候選還要求主資料 rarity 與掉落 rarity 一致；設為 `false` 才會允許其他敵人掉落按策略稀有度命中。
+Nether 金袋通常是 `rarity_level=Gold(3)`，但 `is_rare_drop` 仍可能為 `false`，因此 Nether 策略直接以袋子 `rarity_level` 判定。`NetherEquipmentOnly=true` 時只接受 `MItems.type=91` 的裝備袋與武器 BOX（如 `190049`），Gold/Red 候選還要求主資料 rarity 與掉落 rarity 一致；設為 `false` 才會允許其他敵人掉落按策略稀有度命中。
 
 #### Nether 保留物品
 
@@ -220,6 +220,7 @@ Nether 金袋通常是 `rarity_level=Gold(3)`，但 `is_rare_drop` 仍可能為 
 - `200004`：侵蝕方塊（深部調查素材）
 - `200005`：被侵蝕的寶石（深部調查素材）
 - `200006`：被侵蝕的結晶（深部調查素材）
+- `190049`：rank6武器BOX（`type=91, content_type=30`）
 
 `NetherPreserveMode = AND` 要求同一次響應同時包含裝備目標和至少一個白名單物品；`OR` 接受任一類。白名單留空時保留分支停用，組合模式不生效，仍只按裝備策略判斷。
 

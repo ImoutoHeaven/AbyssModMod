@@ -247,6 +247,21 @@ public static unsafe class BattleSessionAutoSLPatch
         if (instance?._apiService == null)
             return null;
 
+        NetherAPIService? netherApiService = instance._apiService.TryCast<NetherAPIService>();
+        if (netherApiService != null)
+        {
+            Logger.Info(
+                "[F11][NetherAutoSL] pre-model response intercepted; source=resumed"
+            );
+            return BattleSessionAutoSL.RunNether(
+                instance._apiService,
+                netherApiService,
+                initial,
+                ct,
+                "resumed"
+            );
+        }
+
         bool isIdleExploration =
             instance._apiService.TryCast<EncounterQuestAPIService>() != null;
         if (!BattleSessionAutoSLRoutingPolicy.ShouldInterceptExploration(isIdleExploration))

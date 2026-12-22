@@ -301,7 +301,7 @@ namespace AbyssMod
                 "NetherEquipmentOnly",
                 true,
                 "Nether 主数据交叉验证：\n"
-                    + "- true（默认）：只接受 MItems.type=91 的 NetherEquipment 装备袋，"
+                    + "- true（默认）：只接受 MItems.type=91 的 NetherEquipment 装备袋与武器 BOX（如 190049），"
                     + "Gold/Red 候选还要求 MItems.rarity == 掉落 rarity_level。\n"
                     + "- false：跳过装备袋分类，任意敌人掉落均可按所选策略目标命中。\n"
                     + "普通袋实测可能是掉落 rarity_level=0、MItems.rarity=1/2，"
