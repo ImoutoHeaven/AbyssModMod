@@ -5,10 +5,9 @@ using TMPro;
 namespace AbyssMod.Services;
 
 /// <summary>
-/// Updates TMP display text directly via IL2CPP-exposed <see cref="TMP_Text.m_text"/>
-/// and <see cref="TMP_Text.m_havePropertiesChanged"/> properties (avoiding HarmonyX
-/// AccessTools.Field warnings and set_text prefix re-entry), then marks vertices/layout
-/// dirty and notifies any enclosing <c>BaseEasyLayoutGroup</c>.
+/// Updates TMP display text directly via IL2CPP-exposed <see cref="TMP_Text"/> properties,
+/// mirroring native <c>TMP_Text.set_text(string)</c> without triggering the Harmony prefix
+/// or forcing a synchronous mesh rebuild, then notifies any enclosing <c>BaseEasyLayoutGroup</c>.
 /// </summary>
 public static class TmpTextHelper
 {
@@ -19,11 +18,15 @@ public static class TmpTextHelper
 
         try
         {
+            if (!tmp.m_IsTextBackingStringDirty && string.Equals(tmp.m_text, text, StringComparison.Ordinal))
+                return true;
+
+            tmp.m_IsTextBackingStringDirty = false;
             tmp.m_text = text;
+            tmp.m_inputSource = TMP_Text.TextInputSources.TextString;
             tmp.m_havePropertiesChanged = true;
             tmp.SetVerticesDirty();
             tmp.SetLayoutDirty();
-            tmp.ForceMeshUpdate(false, false);
             EasyLayoutTextPatch.NotifyTextChanged(tmp);
             return true;
         }

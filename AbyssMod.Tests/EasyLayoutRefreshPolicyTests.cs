@@ -19,6 +19,53 @@ public class EasyLayoutRefreshPolicyTests
         Assert.False(EasyLayoutRefreshPolicy.IsWidthPositive(float.NegativeInfinity));
     }
 
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    public void IsWidthConstrainedLayout_MatchesOnlyVerticalWithoutFitWidth(
+        bool isHorizontal,
+        bool fitsWidth,
+        bool expected
+    )
+    {
+        Assert.Equal(expected, EasyLayoutRefreshPolicy.IsWidthConstrainedLayout(isHorizontal, fitsWidth));
+    }
+
+    [Fact]
+    public void DidMarginChange_HandlesEpsilonChangesAndNonFiniteValues()
+    {
+        Assert.False(EasyLayoutRefreshPolicy.DidMarginChange(430f, 430f, 50f, 50f));
+        Assert.False(EasyLayoutRefreshPolicy.DidMarginChange(430f, 430.009f, 50f, 50.01f));
+        Assert.True(EasyLayoutRefreshPolicy.DidMarginChange(430f, 430.02f, 50f, 50f));
+        Assert.True(EasyLayoutRefreshPolicy.DidMarginChange(430f, 430f, 50f, 49.98f));
+        Assert.True(EasyLayoutRefreshPolicy.DidMarginChange(0f, 430f, 0f, 0f));
+
+        Assert.False(EasyLayoutRefreshPolicy.DidMarginChange(float.NaN, float.NaN, 50f, 50f));
+        Assert.True(EasyLayoutRefreshPolicy.DidMarginChange(float.NaN, 430f, 50f, 50f));
+        Assert.True(EasyLayoutRefreshPolicy.DidMarginChange(430f, float.NaN, 50f, 50f));
+        Assert.True(EasyLayoutRefreshPolicy.DidMarginChange(430f, 430f, float.NaN, 50f));
+
+        Assert.False(
+            EasyLayoutRefreshPolicy.DidMarginChange(
+                float.PositiveInfinity,
+                float.PositiveInfinity,
+                float.NegativeInfinity,
+                float.NegativeInfinity
+            )
+        );
+        Assert.True(
+            EasyLayoutRefreshPolicy.DidMarginChange(
+                float.PositiveInfinity,
+                float.NegativeInfinity,
+                50f,
+                50f
+            )
+        );
+        Assert.True(EasyLayoutRefreshPolicy.DidMarginChange(430f, float.PositiveInfinity, 50f, 50f));
+    }
+
     [Fact]
     public void EvaluatePendingFlush_WaitsIndefinitelyWhileInactive()
     {

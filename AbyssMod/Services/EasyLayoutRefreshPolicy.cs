@@ -1,5 +1,7 @@
 #nullable enable
 
+using System;
+
 namespace AbyssMod.Services;
 
 /// <summary>Action for a queued <c>BaseEasyLayoutGroup</c> evaluated in <c>FlushPending</c>.</summary>
@@ -18,9 +20,35 @@ public enum PendingFlushAction
 public static class EasyLayoutRefreshPolicy
 {
     public const int MaxActiveZeroWidthAttempts = 4;
+    public const float MarginChangeEpsilon = 0.01f;
 
     public static bool IsWidthPositive(float width) =>
         width > 0f && !float.IsNaN(width) && !float.IsInfinity(width);
+
+    public static bool IsWidthConstrainedLayout(bool isHorizontalLayout, bool fitsWidth) =>
+        !isHorizontalLayout && !fitsWidth;
+
+    public static bool DidMarginChange(
+        float previousWidth,
+        float currentWidth,
+        float previousHeight,
+        float currentHeight
+    ) =>
+        DidDimensionChange(previousWidth, currentWidth)
+        || DidDimensionChange(previousHeight, currentHeight);
+
+    private static bool DidDimensionChange(float previous, float current)
+    {
+        bool prevNaN = float.IsNaN(previous);
+        bool currNaN = float.IsNaN(current);
+        if (prevNaN || currNaN)
+            return prevNaN != currNaN;
+
+        if (float.IsInfinity(previous) || float.IsInfinity(current))
+            return previous != current;
+
+        return Math.Abs(previous - current) > MarginChangeEpsilon;
+    }
 
     public static PendingFlushAction EvaluatePendingFlush(
         bool isActiveAndEnabled,

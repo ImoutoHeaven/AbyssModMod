@@ -10,9 +10,10 @@ namespace AbyssMod.Patches;
 
 /// <summary>
 /// Unity 6000.3.8f1 / TMP fix for <see cref="BaseEasyLayoutGroup"/>:
-/// ensures wrapped <see cref="TextMeshProUGUI"/> descendants have materialized
-/// <c>m_marginWidth</c> and <c>m_isPreferredHeightDirty = true</c> before
-/// <see cref="BaseEasyLayoutGroup.LayoutUpdate"/> queries preferred height.
+/// ensures wrapped <see cref="TextMeshProUGUI"/> descendants under width-constrained
+/// vertical layouts have materialized <c>m_marginWidth</c> and <c>m_isPreferredHeightDirty = true</c>
+/// before <see cref="BaseEasyLayoutGroup.LayoutUpdate"/> queries preferred height,
+/// without leaving an orphaned <c>m_isLayoutDirty = true</c> that breaks <c>Cull()</c>.
 /// </summary>
 [HarmonyPatch]
 public static class EasyLayoutTextPatch
@@ -192,6 +193,11 @@ public static class EasyLayoutTextPatch
                 continue;
 
             hasWrappedChildren = true;
+
+            BaseEasyLayoutGroup controllingGroup = FindControllingLayoutGroup(child, group);
+            if (!IsWidthConstrainedGroup(controllingGroup))
+                continue;
+
             RectTransform rectTransform = child.rectTransform;
             float width = rectTransform != null ? rectTransform.rect.width : 0f;
 
@@ -199,9 +205,20 @@ public static class EasyLayoutTextPatch
             {
                 if (preparePositiveWidth)
                 {
+                    float prevMarginWidth = child.m_marginWidth;
+                    float prevMarginHeight = child.m_marginHeight;
                     child.ComputeMarginSize();
                     child.m_isPreferredHeightDirty = true;
-                    child.SetLayoutDirty();
+
+                    if (EasyLayoutRefreshPolicy.DidMarginChange(
+                            prevMarginWidth,
+                            child.m_marginWidth,
+                            prevMarginHeight,
+                            child.m_marginHeight))
+                    {
+                        child.m_havePropertiesChanged = true;
+                        child.SetVerticesDirty();
+                    }
                 }
             }
             else
@@ -209,6 +226,36 @@ public static class EasyLayoutTextPatch
                 anyZeroWidth = true;
             }
         }
+    }
+
+    private static BaseEasyLayoutGroup FindControllingLayoutGroup(
+        TextMeshProUGUI child,
+        BaseEasyLayoutGroup rootGroup
+    )
+    {
+        Transform current = child.transform;
+        Transform rootTransform = rootGroup.transform;
+        for (int depth = 0; depth < MaxParentWalkDepth && current != null; depth++)
+        {
+            BaseEasyLayoutGroup candidate = current.GetComponent<BaseEasyLayoutGroup>();
+            if (candidate != null && candidate.enabled)
+                return candidate;
+
+            if (rootTransform != null && current.Pointer == rootTransform.Pointer)
+                break;
+
+            current = current.parent;
+        }
+
+        return rootGroup;
+    }
+
+    private static bool IsWidthConstrainedGroup(BaseEasyLayoutGroup layoutGroup)
+    {
+        bool isHorizontal = layoutGroup.TryCast<EasyHorizontalLayoutGroup>() != null;
+        BaseEasyHVLayoutGroup hv = layoutGroup.TryCast<BaseEasyHVLayoutGroup>();
+        bool fitsWidth = hv != null && hv._thisSizeFitWidth;
+        return EasyLayoutRefreshPolicy.IsWidthConstrainedLayout(isHorizontal, fitsWidth);
     }
 
     private static bool IsWordWrapped(TextMeshProUGUI tmp)
