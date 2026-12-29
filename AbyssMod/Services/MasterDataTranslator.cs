@@ -244,6 +244,8 @@ internal sealed class MasterDataTranslator
         public int Translate(IMasterLoadResult result)
         {
             var rows = _getRows(result);
+            if (rows == null)
+                return 0;
             int count = 0;
             foreach (var row in rows)
             {

@@ -11,9 +11,11 @@ namespace AbyssMod.Services;
 public static class UiTextTranslator
 {
     private static bool _loadRequested;
+
     public static string Translate(TMP_Text text, string value)
     {
-        if (!Config.Translation.Value || Plugin.Trans == null || value == null)
+        var trans = TranslationManager.Current;
+        if (!Config.Translation.Value || trans == null || value == null)
             return value;
         if (value.Length == 0)
             return value;
@@ -23,7 +25,7 @@ public static class UiTextTranslator
             _loadRequested = true;
             try
             {
-                _ = Plugin.Trans.EnsureStaticTranslationsLoadedAsync();
+                _ = trans.EnsureStaticTranslationsLoadedAsync();
             }
             catch (Exception ex)
             {
@@ -32,7 +34,7 @@ public static class UiTextTranslator
         }
 
         string path = GetTransformPath(text) ?? "";
-        return Plugin.Trans.TryTranslateUiText(path, value, out var translated)
+        return trans.TryTranslateUiText(path, value, out var translated)
             ? translated
             : value;
     }

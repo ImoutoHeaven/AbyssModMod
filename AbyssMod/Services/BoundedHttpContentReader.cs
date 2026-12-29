@@ -17,7 +17,7 @@ public static class BoundedHttpContentReader
 
     public static async Task<byte[]> ReadAsync(
         HttpContent content,
-        int maxBytes,
+        long maxBytes,
         CancellationToken cancellationToken = default
     )
     {

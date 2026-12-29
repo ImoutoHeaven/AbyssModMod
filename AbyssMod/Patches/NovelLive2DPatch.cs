@@ -18,7 +18,7 @@ internal static class NovelLive2DPatch
     private const float NovelLive2DScaleSaveDelay = 1f;
 
     private static readonly Dictionary<IntPtr, RenderState> RenderStates = new();
-    private static readonly Dictionary<Transform, Vector3> NovelLive2DOriginalScales = new();
+    private static readonly Dictionary<IntPtr, (Transform Root, Vector3 OriginalScale)> NovelLive2DOriginalScales = new();
     private static readonly NovelLive2DScaleState NovelLive2DScale = new(
         NovelLive2DScaleSaveDelay
     );
@@ -149,13 +149,13 @@ internal static class NovelLive2DPatch
         if (root == null)
             return;
 
-        if (!NovelLive2DOriginalScales.TryGetValue(root, out var originalScale))
+        if (!NovelLive2DOriginalScales.TryGetValue(root.Pointer, out var entry))
         {
-            originalScale = root.localScale;
-            NovelLive2DOriginalScales[root] = originalScale;
+            entry = (root, root.localScale);
+            NovelLive2DOriginalScales[root.Pointer] = entry;
         }
         root.localScale = ScaleNovelLive2D(
-            originalScale,
+            entry.OriginalScale,
             NovelLive2DScale.Current(Config.NovelLive2DScale.Value)
         );
     }
@@ -164,12 +164,15 @@ internal static class NovelLive2DPatch
     [HarmonyPatch(typeof(NovelLive2DController), nameof(NovelLive2DController.Release))]
     public static void ReleaseController(NovelLive2DController __instance)
     {
+        if (__instance == null)
+            return;
+
         if (RenderStates.Remove(__instance.Pointer, out var state))
             state.Restore();
 
-        var root = __instance?._canvasRoot;
-        if (root != null && NovelLive2DOriginalScales.Remove(root, out var originalScale))
-            root.localScale = originalScale;
+        var root = __instance._canvasRoot;
+        if (root != null && NovelLive2DOriginalScales.Remove(root.Pointer, out var entry))
+            root.localScale = entry.OriginalScale;
     }
 
     [HarmonyPrefix]
@@ -215,12 +218,13 @@ internal static class NovelLive2DPatch
         foreach (var state in RenderStates.Values)
             state.Restore();
         RenderStates.Clear();
+        NovelLive2DOriginalScales.Clear();
     }
 
     private static void ApplyNovelLive2DScale()
     {
         float scale = NovelLive2DScale.Current(Config.NovelLive2DScale.Value);
-        foreach (var (root, originalScale) in NovelLive2DOriginalScales)
+        foreach (var (_, (root, originalScale)) in NovelLive2DOriginalScales)
             if (root != null)
                 root.localScale = ScaleNovelLive2D(originalScale, scale);
     }

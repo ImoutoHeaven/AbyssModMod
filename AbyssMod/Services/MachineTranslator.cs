@@ -162,7 +162,7 @@ public static class MachineTranslator
         if (!Config.MTEnabled.Value || _novelScriptScenes.IsHolding(template))
             return text;
 
-        var priority = category == TextClassifier.Dialogue || category == TranslationPaths.Titles
+        var priority = category == TextClassifier.Dialogue || category == "titles"
             ? TranslationPriority.Urgent
             : TranslationPriority.Foreground;
         if (_pending.Enqueue(
@@ -1014,7 +1014,7 @@ public static class MachineTranslator
     private static void PruneGraduatedKeys()
     {
         // add-on 目錄：other/ 的兄弟目錄
-        var addOnDir = Path.Combine(Path.GetDirectoryName(_otherDir)!, TranslationPaths.AddOn);
+        var addOnDir = Path.Combine(Path.GetDirectoryName(_otherDir)!, "add-on");
         if (!Directory.Exists(addOnDir) || !Directory.Exists(_otherDir))
             return;
 

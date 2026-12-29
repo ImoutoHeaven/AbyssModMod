@@ -1,92 +1,116 @@
+#nullable enable
+
 using System;
-using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 
 namespace AbyssMod.Services;
 
 /// <summary>
-/// 翻译资源路径构建工具。
-/// 负责生成远程 URL 和本地缓存路径。
+/// 翻译资源路径与 URL 规范化工具（Tier 1 纯 BCL）。
 /// </summary>
 public static class TranslationPaths
 {
-    // ──────────────────────────────────────────────────
-    // 类型常量（与作者 CDN 仓库一致）
-    // ──────────────────────────────────────────────────
-    public const string Manifest            = "manifest";
-    public const string Names               = "names";
-    public const string Titles              = "titles";
-    public const string Descriptions        = "descriptions";
-    public const string AnotherName         = "another_name";
+    public const string DefaultDictionaryCdn = "https://translation.ntr.best/dotabyss";
+    public const string DefaultManifestRootUrl = "https://yaku.ntr.best/api/projects/dotabyss/manifest";
+    public const string DefaultLanguage = "zh_Hans";
+    public const string ManifestIndexFileName = "manifest.index.json";
+
+    public const string Names = "names";
+    public const string UiTexts = "ui_texts";
+    public const string Static = "static";
+    public const string Novels = "novels";
+    public const string Other = "other";
     public const string AbilityDescriptions = "ability_descriptions";
-    public const string Novels              = "novels";
-    public const string Static              = "static";
-    public const string UiTexts             = "ui_texts";
 
-    // 本仓库自定义类型（作者 CDN 无此目录，不会被覆盖，靠本地文件兜底）
-    public const string Items  = "items";
-    public const string Ui     = "ui";
-    public const string Other  = "other";
-
-    /// <summary>所有本地自定义类别的统一容器目录（translations/add-on/）。</summary>
-    public const string AddOn = "add-on";
-
-    /// <summary>由 master_mapping.json dict_types 驱动，启动时由 MasterMapping.Load 填充。</summary>
-    public static IReadOnlyList<string> ContentTypes { get; private set; } = [];
-
-    public static void SetContentTypes(List<string> types) => ContentTypes = types;
-
-    /// <summary>上游 v1.0.8 唯一允许的远程资源类型。</summary>
-    public static bool IsCdnFlatType(string type) =>
-        string.Equals(type, Manifest, StringComparison.Ordinal)
-        || string.Equals(type, Names, StringComparison.Ordinal)
-        || string.Equals(type, Novels, StringComparison.Ordinal)
-        || string.Equals(type, Static, StringComparison.Ordinal)
-        || string.Equals(type, UiTexts, StringComparison.Ordinal);
-
-    // ──────────────────────────────────────────────────
-    // URL / 路径构建
-    // ──────────────────────────────────────────────────
-
-    public static string BuildRemoteUrl(string cdn, string type, string language, string id = null)
+    public static string NormalizeLanguageTag(string? language)
     {
-        return type switch
-        {
-            Novels when id != null => $"{cdn}/{Novels}/{id}/{language}.json",
-            Novels => throw new ArgumentException("Novel ID is required for novels type"),
-            _ => $"{cdn}/{type}/{language}.json",
-        };
+        string trimmed = (language ?? string.Empty).Trim();
+        if (trimmed.Length == 0)
+            trimmed = DefaultLanguage;
+        return trimmed.Replace('_', '-');
     }
 
-    public static string BuildAddOnCachePath(string cacheDir, string category, string language) =>
-        Path.Combine(cacheDir, AddOn, category, $"{language}.json");
-
-    public static string BuildCachePath(string cacheDir, string type, string language, string id = null)
+    public static string NormalizeHttpBaseUrl(
+        string? rawUrl,
+        string fallbackUrl,
+        out bool usedFallback
+    )
     {
-        if (type == Novels && id != null)
-            return Path.Combine(cacheDir, language, Novels, $"{id}.json");
-        if (type == Novels)
-            throw new ArgumentException("Novel ID is required for novels type");
-
-        return Path.Combine(cacheDir, language, $"{type}.json");
-    }
-
-    public static IEnumerable<string> EnumerateLocalCategories(string cacheDir, string language)
-    {
-        var addOnDir = Path.Combine(cacheDir, AddOn);
-        if (!Directory.Exists(addOnDir))
-            yield break;
-
-        foreach (var dir in Directory.GetDirectories(addOnDir))
+        string candidate = (rawUrl ?? string.Empty).Trim().TrimEnd('/');
+        if (
+            candidate.Length > 0
+            && Uri.TryCreate(candidate, UriKind.Absolute, out Uri? uri)
+            && (
+                string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+            )
+        )
         {
-            var langFile = Path.Combine(dir, $"{language}.json");
-            if (File.Exists(langFile))
-                yield return Path.GetFileName(dir);
+            usedFallback = false;
+            return candidate;
         }
+
+        usedFallback = true;
+        return (fallbackUrl ?? string.Empty).Trim().TrimEnd('/');
     }
 
-    /// <summary>master_mapping dict_types 中尚未列入 ReservedTypes 的类型（用于增量加载）。</summary>
-    public static IEnumerable<string> EnumerateMasterDictTypes() =>
-        ContentTypes.Where(t => !string.Equals(t, Novels, StringComparison.OrdinalIgnoreCase));
+    public static string BuildManifestUrl(string manifestRootUrl, string? language)
+    {
+        string root = (manifestRootUrl ?? string.Empty).Trim().TrimEnd('/');
+        return $"{root}/{NormalizeLanguageTag(language)}";
+    }
+
+    public static string BuildDictionaryUrl(
+        string dictionaryCdn,
+        string? language,
+        string resourceKey
+    )
+    {
+        string normalizedKey = ValidateResourceKey(resourceKey);
+        string root = (dictionaryCdn ?? string.Empty).Trim().TrimEnd('/');
+        return $"{root}/{NormalizeLanguageTag(language)}/{normalizedKey}.json";
+    }
+
+    public static string BuildStaticCacheDirectory(string cacheRoot, string? language) =>
+        Path.Combine(cacheRoot, NormalizeLanguageTag(language));
+
+    public static string BuildManifestIndexPath(string cacheRoot, string? language) =>
+        Path.Combine(BuildStaticCacheDirectory(cacheRoot, language), ManifestIndexFileName);
+
+    public static string BuildResourceCachePath(
+        string cacheRoot,
+        string? language,
+        string resourceKey
+    )
+    {
+        string normalizedKey = ValidateResourceKey(resourceKey);
+        string baseDir = BuildStaticCacheDirectory(cacheRoot, language);
+        string[] segments = normalizedKey.Split('/');
+        string combined = baseDir;
+        foreach (string segment in segments)
+            combined = Path.Combine(combined, segment);
+        return combined + ".json";
+    }
+
+    public static string ValidateResourceKey(string? resourceKey)
+    {
+        if (string.IsNullOrWhiteSpace(resourceKey))
+            throw new ArgumentException("Resource key must not be empty.", nameof(resourceKey));
+
+        string key = resourceKey.Trim();
+        if (key.StartsWith('/') || key.EndsWith('/') || key.Contains('\\'))
+            throw new ArgumentException($"Invalid resource key: {resourceKey}", nameof(resourceKey));
+
+        string[] segments = key.Split('/');
+        foreach (string segment in segments)
+        {
+            if (segment.Length == 0 || segment == "." || segment == "..")
+                throw new ArgumentException(
+                    $"Invalid resource key segment in: {resourceKey}",
+                    nameof(resourceKey)
+                );
+        }
+
+        return key;
+    }
 }

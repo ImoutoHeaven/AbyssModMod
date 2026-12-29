@@ -22,7 +22,7 @@ public static class UiContextHelper
                 itemList?._nameText != null
                 && itemList._nameText.GetInstanceID() == tmp.GetInstanceID()
             )
-                return TranslationPaths.Items;
+                return "items";
         }
         catch { }
 
@@ -33,7 +33,7 @@ public static class UiContextHelper
                 itemPopup?._nameText != null
                 && itemPopup._nameText.GetInstanceID() == tmp.GetInstanceID()
             )
-                return TranslationPaths.Items;
+                return "items";
         }
         catch { }
 
@@ -46,7 +46,7 @@ public static class UiContextHelper
                 return TextClassifier.AbyssCode;
 
             if (IsUnder(tmp, "Dictionary", "Encyclopedia", "Library", "NovelList", "StoryReplay", "MainStory", "ScenarioList"))
-                return TranslationPaths.Titles;
+                return "titles";
 
             if (IsUnder(tmp, "Option", "Settings", "Config", "MenuPopup", "GameMenu"))
                 return TextClassifier.System;

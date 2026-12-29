@@ -33,9 +33,9 @@ public class MachineTranslationTextProtectionTests
     public void Item_context_takes_precedence_over_character_name_field()
     {
         Assert.Equal(
-            TranslationPaths.Items,
+            "items",
             MachineTranslationCategoryPolicy.ResolveNameFieldCategory(
-                TranslationPaths.Items,
+                "items",
                 isNameField: true
             )
         );

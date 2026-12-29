@@ -12,10 +12,12 @@ public class TranslationLoadingPolicyTests
             Path.Combine(root, "AbyssMod", "Services", "TranslationManager.cs")
         );
         var start = source.IndexOf("public async Task LoadTranslationAsync()", StringComparison.Ordinal);
-        var end = source.IndexOf("private async Task<Dictionary<string, string>> BuildLocalAddOnFallbackAsync", start, StringComparison.Ordinal);
+        var end = source.IndexOf("private static Dictionary<string, string> BuildFallbackDictionary", start, StringComparison.Ordinal);
         var method = source.Substring(start, end - start);
 
         Assert.DoesNotContain("Config.Translation.Value", method);
+        Assert.Contains("finally", method);
+        Assert.Contains("_staticLoadCompleted = true;", method);
     }
 
     [Fact]
@@ -31,12 +33,13 @@ public class TranslationLoadingPolicyTests
 
         Assert.Contains("RequestCurrentNovelTranslation();", method);
         Assert.DoesNotContain(".Wait()", method);
-        Assert.DoesNotContain("!Plugin.Trans.Novels.ContainsKey", method);
+        Assert.DoesNotContain("Plugin.Trans", source);
 
         var managerSource = File.ReadAllText(
             Path.Combine(root, "AbyssMod", "Services", "TranslationManager.cs")
         );
         Assert.Contains("Task.Run", managerSource);
+        Assert.Contains("public static TranslationManager Current", managerSource);
     }
 
     [Fact]
@@ -75,7 +78,7 @@ public class TranslationLoadingPolicyTests
             Path.Combine(root, "AbyssMod", "Services", "TranslationManager.cs")
         );
         var start = source.IndexOf("public async Task LoadTranslationAsync()", StringComparison.Ordinal);
-        var end = source.IndexOf("private async Task", start + 1, StringComparison.Ordinal);
+        var end = source.IndexOf("private static Dictionary<string, string> BuildFallbackDictionary", start + 1, StringComparison.Ordinal);
         var method = source.Substring(start, end - start);
 
         Assert.Contains("_snapshot = new TranslationSnapshot(", method);
@@ -148,6 +151,18 @@ public class TranslationLoadingPolicyTests
         Assert.True(applyGuard >= 0 && applyGuard < applyLookup);
         Assert.Contains("_inTranslation || IsNovelLetterText(instance)", apply);
         Assert.True(enableGuard >= 0 && enableGuard < enableLookup);
+    }
+
+    [Fact]
+    public void GeneralTextPatch_does_not_hook_TMP_Text_SetText()
+    {
+        var root = FindRepositoryRoot();
+        var source = File.ReadAllText(
+            Path.Combine(root, "AbyssMod", "Patches", "GeneralTextPatch.cs")
+        );
+
+        Assert.DoesNotContain("[HarmonyPatch(typeof(TMP_Text), \"SetText\"", source);
+        Assert.DoesNotContain("[HarmonyPatch(typeof(TMP_Text), nameof(TMP_Text.SetText)", source);
     }
 
     [Fact]

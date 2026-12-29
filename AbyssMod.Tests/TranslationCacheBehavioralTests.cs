@@ -1,10 +1,14 @@
 #nullable enable
 
+using System;
 using System.Collections.Concurrent;
-using System.Diagnostics;
+using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using AbyssMod.Services;
 using Xunit;
 
@@ -20,200 +24,211 @@ namespace AbyssMod
 
 namespace AbyssMod.Tests
 {
-[CollectionDefinition("SafeToastSerial", DisableParallelization = true)]
-public sealed class SafeToastSerialCollection { }
-
-[Collection("SafeToastSerial")]
-public sealed class TranslationCacheBehavioralTests : IDisposable
-{
-    private readonly string _tempDir;
-
-    public TranslationCacheBehavioralTests()
+    public sealed class TranslationCacheBehavioralTests : IDisposable
     {
-        _tempDir = Path.Combine(Path.GetTempPath(), "abyssmod-cache-tests-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(_tempDir);
-        DrainSafeToast();
-    }
+        private const string ManifestRoot = "https://yaku.ntr.best/api/projects/dotabyss/manifest";
+        private const string DictCdn = "https://translation.ntr.best/dotabyss";
+        private readonly string _tempDir;
 
-    public void Dispose()
-    {
-        DrainSafeToast();
-        try
+        public TranslationCacheBehavioralTests()
         {
-            if (Directory.Exists(_tempDir))
-                Directory.Delete(_tempDir, recursive: true);
-        }
-        catch { }
-    }
-
-    [Fact]
-    public async Task Blank_cdn_with_purged_cache_performs_zero_http_requests_and_emits_no_toasts()
-    {
-        var handler = new FakeHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.InternalServerError));
-        using var client = new HttpClient(handler);
-        var cache = new TranslationCache("   ", _tempDir, "zh_Hans", client);
-
-        Assert.False(cache.IsRemoteConfigured);
-        Assert.False(cache.IsRemoteAvailable);
-
-        await cache.FetchManifestAsync();
-        var bundle = await cache.LoadStaticBundleAsync();
-        var uiTexts = await cache.LoadUiTextsAsync();
-        var names = await cache.LoadAsync(TranslationPaths.Names);
-        var novel = await cache.LoadAsync(TranslationPaths.Novels, "mas_1001010101");
-
-        Assert.Empty(handler.RequestedUrls);
-        Assert.False(SafeToast.TryDequeue(out _));
-        Assert.NotNull(bundle);
-        Assert.Empty(bundle);
-        Assert.NotNull(uiTexts);
-        Assert.Empty(uiTexts);
-        Assert.NotNull(names);
-        Assert.Empty(names);
-        Assert.NotNull(novel);
-        Assert.Empty(novel);
-    }
-
-    [Fact]
-    public async Task Dead_cdn_with_purged_cache_opens_circuit_on_manifest_404_and_skips_followup_http()
-    {
-        var handler = new FakeHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.NotFound));
-        using var client = new HttpClient(handler);
-        var cache = new TranslationCache("https://dead.example.com/translations", _tempDir, "zh_Hans", client);
-
-        await cache.FetchManifestAsync();
-        Assert.False(cache.IsRemoteAvailable);
-
-        Assert.Null(await cache.LoadStaticBundleAsync());
-        Assert.Null(await cache.LoadUiTextsAsync());
-        Assert.Null(await cache.LoadAsync(TranslationPaths.Names));
-        Assert.Null(await cache.LoadAsync(TranslationPaths.Novels, "hmr_11120100021"));
-
-        Assert.Single(handler.RequestedUrls);
-        Assert.EndsWith("/manifest/zh_Hans.json", handler.RequestedUrls.Single(), StringComparison.Ordinal);
-        Assert.True(SafeToast.TryDequeue(out var toast));
-        Assert.Equal("翻译服务", toast.Title);
-        Assert.False(SafeToast.TryDequeue(out _));
-    }
-
-    [Fact]
-    public async Task Dead_cdn_with_stale_local_cache_loads_stale_and_unlisted_local_files_without_extra_http()
-    {
-        string langDir = Path.Combine(_tempDir, "zh_Hans");
-        string novelsDir = Path.Combine(langDir, "novels");
-        Directory.CreateDirectory(novelsDir);
-
-        File.WriteAllText(
-            Path.Combine(langDir, "manifest.json"),
-            """{"hash":"m1","names":"stale-hash","static":"stale-bundle","ui_texts":"stale-ui","novels":{"listed":"stale-novel-hash"}}""",
-            Encoding.UTF8
-        );
-        File.WriteAllText(
-            Path.Combine(langDir, "names.json"),
-            """{"ヘンリエッタ":"亨丽埃塔"}""",
-            Encoding.UTF8
-        );
-        File.WriteAllText(
-            Path.Combine(langDir, "static.json"),
-            """{"m_items":{"name":{"薬草":"药草"}}}""",
-            Encoding.UTF8
-        );
-        File.WriteAllText(
-            Path.Combine(langDir, "ui_texts.json"),
-            """{"Canvas/Button/Text":{"決定":"确定"}}""",
-            Encoding.UTF8
-        );
-        File.WriteAllText(
-            Path.Combine(novelsDir, "listed.json"),
-            """{"こんにちは":"你好"}""",
-            Encoding.UTF8
-        );
-        File.WriteAllText(
-            Path.Combine(novelsDir, "unlisted.json"),
-            """{"秘密の台詞":"秘密台词"}""",
-            Encoding.UTF8
-        );
-
-        var handler = new FakeHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.NotFound));
-        using var client = new HttpClient(handler);
-        var cache = new TranslationCache("https://dead.example.com/translations", _tempDir, "zh_Hans", client);
-
-        await cache.FetchManifestAsync();
-        var bundle = await cache.LoadStaticBundleAsync();
-        var uiTexts = await cache.LoadUiTextsAsync();
-        var names = await cache.LoadAsync(TranslationPaths.Names);
-        var listedNovel = await cache.LoadAsync(TranslationPaths.Novels, "listed");
-        var unlistedNovel = await cache.LoadAsync(TranslationPaths.Novels, "unlisted");
-        var syncLocal = cache.TryLoadLocalOnly(TranslationPaths.Novels, "listed");
-
-        Assert.Single(handler.RequestedUrls);
-        Assert.Equal("药草", bundle["m_items"]["name"]["薬草"]);
-        Assert.Equal("确定", uiTexts["Canvas/Button/Text"]["決定"]);
-        Assert.Equal("亨丽埃塔", names["ヘンリエッタ"]);
-        Assert.Equal("你好", listedNovel["こんにちは"]);
-        Assert.Equal("秘密台词", unlistedNovel["秘密の台詞"]);
-        Assert.Equal("你好", syncLocal["こんにちは"]);
-        Assert.True(cache.IsLocalCacheCurrent(TranslationPaths.Novels, "listed"));
-    }
-
-    [Fact]
-    public async Task Hanging_cdn_times_out_manifest_probe_and_prevents_followup_stalls()
-    {
-        var handler = new FakeHttpHandler(async (_, ct) =>
-        {
-            await Task.Delay(TimeSpan.FromSeconds(10), ct);
-            return new HttpResponseMessage(HttpStatusCode.OK);
-        });
-        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
-        var cache = new TranslationCache(
-            "https://blackhole.example.com/translations",
-            _tempDir,
-            "zh_Hans",
-            client,
-            unavailableCooldown: TimeSpan.FromMinutes(5),
-            manifestProbeTimeout: TimeSpan.FromMilliseconds(80)
-        );
-
-        var sw = Stopwatch.StartNew();
-        await cache.FetchManifestAsync();
-        Assert.False(cache.IsRemoteAvailable);
-
-        var followupSw = Stopwatch.StartNew();
-        Assert.Null(await cache.LoadAsync(TranslationPaths.Novels, "mas_1001010101"));
-        followupSw.Stop();
-        sw.Stop();
-
-        Assert.Single(handler.RequestedUrls);
-        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2));
-        Assert.True(followupSw.Elapsed < TimeSpan.FromMilliseconds(200));
-    }
-
-    private static void DrainSafeToast()
-    {
-        while (SafeToast.TryDequeue(out _)) { }
-    }
-
-    private sealed class FakeHttpHandler : HttpMessageHandler
-    {
-        private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _responder;
-        public ConcurrentQueue<string> RequestedUrls { get; } = new();
-
-        public FakeHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
-            : this((req, _) => Task.FromResult(responder(req))) { }
-
-        public FakeHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder)
-        {
-            _responder = responder;
+            _tempDir = Path.Combine(
+                Path.GetTempPath(),
+                "abyssmod-cache-tests-" + Guid.NewGuid().ToString("N")
+            );
+            Directory.CreateDirectory(_tempDir);
         }
 
-        protected override Task<HttpResponseMessage> SendAsync(
-            HttpRequestMessage request,
-            CancellationToken cancellationToken
-        )
+        public void Dispose()
         {
-            RequestedUrls.Enqueue(request.RequestUri?.ToString() ?? string.Empty);
-            return _responder(request, cancellationToken);
+            try
+            {
+                if (Directory.Exists(_tempDir))
+                    Directory.Delete(_tempDir, recursive: true);
+            }
+            catch { }
+        }
+
+        [Fact]
+        public async Task Downloads_on_miss_hits_disk_on_matching_md5_and_redownloads_on_md5_change()
+        {
+            string namesHash = "hash-v1";
+            string namesBody = """{"アリス":"爱丽丝"}""";
+
+            var handler = new FakeHttpHandler(req =>
+            {
+                string url = req.RequestUri!.ToString();
+                if (url.EndsWith("/manifest/zh-Hans", StringComparison.Ordinal))
+                {
+                    return JsonResponse(
+                        $$"""{"names":"{{namesHash}}","ui_texts":"ui-v1","static":"st-v1"}"""
+                    );
+                }
+                if (url.EndsWith("/zh-Hans/names.json", StringComparison.Ordinal))
+                    return JsonResponse(namesBody);
+
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            });
+
+            using var client = new HttpClient(handler);
+            var now = DateTimeOffset.UtcNow;
+            var cache = new TranslationCache(
+                ManifestRoot,
+                DictCdn,
+                _tempDir,
+                "zh_Hans",
+                client,
+                TimeSpan.FromSeconds(60),
+                () => now
+            );
+
+            var first = await cache.LoadDictionaryAsync(TranslationPaths.Names);
+            Assert.NotNull(first);
+            Assert.Equal("爱丽丝", first!["アリス"]);
+            Assert.Equal(2, handler.RequestedUrls.Count);
+
+            // Second instance with same manifest MD5 should hit disk with zero dictionary fetch.
+            var handler2 = new FakeHttpHandler(req =>
+            {
+                string url = req.RequestUri!.ToString();
+                if (url.EndsWith("/manifest/zh-Hans", StringComparison.Ordinal))
+                    return JsonResponse("""{"names":"hash-v1"}""");
+                return new HttpResponseMessage(HttpStatusCode.InternalServerError);
+            });
+            using var client2 = new HttpClient(handler2);
+            var cache2 = new TranslationCache(
+                ManifestRoot,
+                DictCdn,
+                _tempDir,
+                "zh_Hans",
+                client2,
+                TimeSpan.FromSeconds(60),
+                () => now
+            );
+            var cached = await cache2.LoadDictionaryAsync(TranslationPaths.Names);
+            Assert.NotNull(cached);
+            Assert.Equal("爱丽丝", cached!["アリス"]);
+            Assert.Single(handler2.RequestedUrls);
+
+            // Changing remote MD5 triggers re-download and updates manifest.index.json atomically.
+            namesHash = "hash-v2";
+            namesBody = """{"アリス":"爱丽丝2"}""";
+            var cache3 = new TranslationCache(
+                ManifestRoot,
+                DictCdn,
+                _tempDir,
+                "zh_Hans",
+                client,
+                TimeSpan.FromSeconds(60),
+                () => now
+            );
+            var updated = await cache3.LoadDictionaryAsync(TranslationPaths.Names);
+            Assert.NotNull(updated);
+            Assert.Equal("爱丽丝2", updated!["アリス"]);
+        }
+
+        [Fact]
+        public async Task ShouldRevalidate_respects_60s_cooldown_for_unlisted_novels()
+        {
+            var now = new DateTimeOffset(2026, 12, 29, 0, 0, 0, TimeSpan.Zero);
+            bool includeNovel = false;
+
+            var handler = new FakeHttpHandler(req =>
+            {
+                string url = req.RequestUri!.ToString();
+                if (url.EndsWith("/manifest/zh-Hans", StringComparison.Ordinal))
+                {
+                    return includeNovel
+                        ? JsonResponse("""{"names":"n1","novels/new_story":"s1"}""")
+                        : JsonResponse("""{"names":"n1"}""");
+                }
+                if (url.EndsWith("/zh-Hans/novels/new_story.json", StringComparison.Ordinal))
+                    return JsonResponse("""{"こんにちは":"你好"}""");
+
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            });
+
+            using var client = new HttpClient(handler);
+            var cache = new TranslationCache(
+                ManifestRoot,
+                DictCdn,
+                _tempDir,
+                "zh_Hans",
+                client,
+                TimeSpan.FromSeconds(60),
+                () => now
+            );
+
+            await cache.EnsureManifestLoadedAsync();
+            Assert.True(cache.HasManifest);
+            Assert.False(cache.IsListedInManifest("novels/new_story"));
+            Assert.False(cache.ShouldRevalidate("novels/new_story"));
+
+            now = now.AddSeconds(59);
+            Assert.False(cache.ShouldRevalidate("novels/new_story"));
+
+            now = now.AddSeconds(1);
+            Assert.True(cache.ShouldRevalidate("novels/new_story"));
+
+            includeNovel = true;
+            await cache.RevalidateManifestAsync();
+            Assert.True(cache.IsListedInManifest("novels/new_story"));
+            Assert.False(cache.ShouldRevalidate("novels/new_story"));
+
+            var novel = await cache.LoadDictionaryAsync("novels/new_story");
+            Assert.NotNull(novel);
+            Assert.Equal("你好", novel!["こんにちは"]);
+        }
+
+        [Fact]
+        public async Task Offline_manifest_failure_falls_back_to_existing_local_json()
+        {
+            string localPath = TranslationPaths.BuildResourceCachePath(
+                _tempDir,
+                "zh_Hans",
+                TranslationPaths.Names
+            );
+            Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+            File.WriteAllText(localPath, """{"ヘンリエッタ":"亨丽埃塔"}""", Encoding.UTF8);
+
+            var handler = new FakeHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.BadGateway));
+            using var client = new HttpClient(handler);
+            var cache = new TranslationCache(ManifestRoot, DictCdn, _tempDir, "zh_Hans", client);
+
+            var names = await cache.LoadDictionaryAsync(TranslationPaths.Names);
+            Assert.NotNull(names);
+            Assert.Equal("亨丽埃塔", names!["ヘンリエッタ"]);
+            Assert.Single(handler.RequestedUrls);
+            Assert.Equal(
+                "https://yaku.ntr.best/api/projects/dotabyss/manifest/zh-Hans",
+                handler.RequestedUrls.Single()
+            );
+        }
+
+        private static HttpResponseMessage JsonResponse(string json) =>
+            new(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json"),
+            };
+
+        private sealed class FakeHttpHandler : HttpMessageHandler
+        {
+            private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;
+            public ConcurrentQueue<string> RequestedUrls { get; } = new();
+
+            public FakeHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
+            {
+                _responder = responder;
+            }
+
+            protected override Task<HttpResponseMessage> SendAsync(
+                HttpRequestMessage request,
+                CancellationToken cancellationToken
+            )
+            {
+                RequestedUrls.Enqueue(request.RequestUri?.ToString() ?? string.Empty);
+                return Task.FromResult(_responder(request));
+            }
         }
     }
-}
 }

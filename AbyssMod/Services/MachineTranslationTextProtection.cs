@@ -21,10 +21,10 @@ internal static class MachineTranslationCategoryPolicy
     {
         if (string.Equals(
                 contextualCategory,
-                TranslationPaths.Items,
+                "items",
                 System.StringComparison.Ordinal
             ))
-            return TranslationPaths.Items;
+            return "items";
 
         return isNameField ? Name : string.Empty;
     }

@@ -24,10 +24,7 @@
     <Compile Include="..\AbyssMod\Patches\StaticNovelMessageState.cs" Link="StaticNovelMessageState.cs" />
     <Compile Include="..\AbyssMod\Patches\NovelTextTranslation.cs" Link="NovelTextTranslation.cs" />
     <Compile Include="..\AbyssMod\Services\TranslationPaths.cs" Link="TranslationPaths.cs" />
-    <Compile Include="..\AbyssMod\Services\ContextualUiTextIndex.cs" Link="ContextualUiTextIndex.cs" />
-    <Compile Include="..\AbyssMod\Services\ContextualUiTextProtocol.cs" Link="ContextualUiTextProtocol.cs" />
     <Compile Include="..\AbyssMod\Services\ContextualMachineTranslationStore.cs" Link="ContextualMachineTranslationStore.cs" />
-    <Compile Include="..\AbyssMod\Services\MasterDataSyncProtocol.cs" Link="MasterDataSyncProtocol.cs" />
     <Compile Include="..\AbyssMod\Services\NovelLive2DScaleState.cs" Link="NovelLive2DScaleState.cs" />
     <Compile Include="..\AbyssMod\Services\UiTranslatedValueCache.cs" Link="UiTranslatedValueCache.cs" />
     <Compile Include="..\AbyssMod\Services\TextCollectionStore.cs" Link="TextCollectionStore.cs" />
@@ -50,11 +47,9 @@
     <Compile Include="..\AbyssMod\Services\TavernFirstCardRetryFlow.cs" Link="TavernFirstCardRetryFlow.cs" />
     <Compile Include="..\AbyssMod\Services\ConfigAutoReloadState.cs" Link="ConfigAutoReloadState.cs" />
     <Compile Include="..\AbyssMod\Services\EasyLayoutRefreshPolicy.cs" Link="EasyLayoutRefreshPolicy.cs" />
-    <Compile Include="..\AbyssMod\Core\UpstreamTranslationPolicy.cs" Link="UpstreamTranslationPolicy.cs" />
     <Compile Include="..\AbyssMod\Patches\PatchPreflightPolicy.cs" Link="PatchPreflightPolicy.cs" />
     <Compile Include="..\AbyssMod\Patches\PatchRegistrationPolicy.cs" Link="PatchRegistrationPolicy.cs" />
     <Compile Include="..\AbyssMod\Patches\StageResultsPatchTargets.cs" Link="StageResultsPatchTargets.cs" />
-    <Compile Include="..\AbyssMod\Models\Manifest.cs" Link="Manifest.cs" />
   </ItemGroup>
 
   <ItemGroup>

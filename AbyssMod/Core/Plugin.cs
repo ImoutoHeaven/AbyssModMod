@@ -1,15 +1,16 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Text;
-using System.Threading.Tasks;
 using AbyssMod.Patches;
 using AbyssMod.Services;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
 using BepInEx.Unity.IL2CPP;
+using BepInEx.Unity.IL2CPP.Utils.Collections;
 using UnityEngine;
 using Utility.Fonts;
 using Utility.Toast;
@@ -27,6 +28,7 @@ public class Plugin : BasePlugin
     public static new ManualLogSource Log;
     public static MonoBehaviour Instance;
     public static TranslationManager Trans;
+    private static HttpClient _httpClient;
 
     public override void Load()
     {
@@ -77,7 +79,6 @@ public class Plugin : BasePlugin
         );
         Instance = AddComponent<Hotkey>();
 
-        MasterMapping.Load();
         Initialize();
         PatchManager.Initialize();
         Trans.Initialize();
@@ -92,29 +93,43 @@ public class Plugin : BasePlugin
     {
         var socketsHandler = new SocketsHttpHandler
         {
+            AutomaticDecompression = DecompressionMethods.All,
             PooledConnectionLifetime = TimeSpan.FromMinutes(PooledConnectionLifetimeMinutes),
             PooledConnectionIdleTimeout = TimeSpan.FromMinutes(PooledConnectionIdleTimeoutMinutes),
         };
-        var httpClient = new HttpClient(new CryptoHandler(socketsHandler))
+        var cryptoHandler = new TranslationCryptoHandler(
+            socketsHandler,
+            AbyssMod.Config.TranslationCryptoTag.Value,
+            AbyssMod.Config.TranslationCryptoKey.Value
+        );
+        _httpClient = new HttpClient(cryptoHandler)
         {
             Timeout = TimeSpan.FromSeconds(HttpTimeoutSeconds),
         };
-        httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(
+        _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(
             $"{MyPluginInfo.PLUGIN_GUID}/{MyPluginInfo.PLUGIN_VERSION}"
         );
 
         var cache = new TranslationCache(
-            AbyssMod.Config.TranslationCDN.Value,
+            AbyssMod.Config.ManifestRootURL.Value,
+            AbyssMod.Config.DictionaryCDN.Value,
             Path.Combine(Paths.PluginPath, MyPluginInfo.PLUGIN_GUID, "cache", "translations"),
             AbyssMod.Config.TranslationLanguage.Value,
-            httpClient
+            _httpClient,
+            Logger.Info,
+            Logger.Warn
         );
 
         string path = AbyssMod.Config.FontBundlePath.Value;
         string resolvedPath = Path.IsPathRooted(path) ? path : Path.Combine(Paths.PluginPath, path);
 
         var font = new FontHelper(resolvedPath);
-        Trans = new TranslationManager(cache, font);
+        Trans = new TranslationManager(
+            cache,
+            font,
+            routine => Instance?.StartCoroutine(routine.WrapToIl2Cpp())
+        );
+        TranslationManager.Current = Trans;
 
         // 机翻数据归入 translations/other 类型目录（作者 CDN 无此类型，不会被覆盖）
         MachineTranslator.Initialize(
@@ -132,6 +147,11 @@ public class Plugin : BasePlugin
     public override bool Unload()
     {
         TmpTextHelper.TextChanged = null;
+        MasterDataTranslationPatch.Reset();
+        TranslationManager.Current = null;
+        Trans = null;
+        _httpClient?.Dispose();
+        _httpClient = null;
         NovelLive2DPatch.FlushNovelLive2DScale();
         NovelLive2DPatch.Reset();
         NovelStageVolumeController.Shutdown();

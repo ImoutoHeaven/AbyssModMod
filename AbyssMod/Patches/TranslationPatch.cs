@@ -73,20 +73,23 @@ public static class TranslationPatch
     )
     {
         translation = null;
+        var trans = TranslationManager.Current;
         return Config.Translation.Value
+            && trans != null
             && !string.IsNullOrEmpty(novelId)
-            && Plugin.Trans.Novels.TryGetValue(novelId, out translation);
+            && trans.Novels.TryGetValue(novelId, out translation);
     }
 
     [HarmonyPostfix]
     [HarmonyPatch(typeof(NovelPathUtility), nameof(NovelPathUtility.GetNovelScenarioDirectory))]
     public static void SetupTranslation(string novelId)
     {
-        if (!Config.Translation.Value || Plugin.Trans == null || string.IsNullOrEmpty(novelId))
+        var trans = TranslationManager.Current;
+        if (!Config.Translation.Value || trans == null || string.IsNullOrEmpty(novelId))
             return;
 
-        Plugin.Log.LogInfo($"NovelId: {novelId}");
-        Plugin.Trans.EnsureNovelTranslationLoaded(novelId);
+        Logger.Info($"NovelId: {novelId}");
+        trans.EnsureNovelTranslationLoaded(novelId);
     }
 
     [HarmonyPostfix]
@@ -140,7 +143,8 @@ public static class TranslationPatch
                 rows,
                 rows.Count == __result.Count
             );
-            if (Plugin.Trans != null)
+            var trans = TranslationManager.Current;
+            if (trans != null)
             {
                 foreach (
                     string segmentId in NovelScenarioCandidateCollector.CollectSceneIds(
@@ -148,7 +152,7 @@ public static class TranslationPatch
                         scene
                     )
                 )
-                    Plugin.Trans.EnsureNovelTranslationLoaded(segmentId);
+                    trans.EnsureNovelTranslationLoaded(segmentId);
             }
             if (!Config.MTEnabled.Value)
                 return;
@@ -189,19 +193,19 @@ public static class TranslationPatch
     [HarmonyPatch(typeof(NovelScriptInfoUtility), nameof(NovelScriptInfoUtility.GetScriptInfo))]
     public static void SetTitleAndDescription(ValueTuple<string, string> __result)
     {
-        if (!Config.Translation.Value || Plugin.Trans == null || __result == null)
+        if (!Config.Translation.Value || TranslationManager.Current == null || __result == null)
             return;
 
         if (!string.IsNullOrEmpty(__result.Item1))
             __result.Item1 = ResolveMetadataText(
-                Plugin.Trans.Titles,
-                TranslationPaths.Titles,
+                TranslationManager.Current.Titles,
+                "titles",
                 __result.Item1
             );
 
         if (!string.IsNullOrEmpty(__result.Item2))
             __result.Item2 = ResolveMetadataText(
-                Plugin.Trans.Descriptions,
+                TranslationManager.Current.Descriptions,
                 TextClassifier.Dialogue,
                 __result.Item2
             );
@@ -211,20 +215,20 @@ public static class TranslationPatch
     [HarmonyPatch(typeof(NovelTitle), nameof(NovelTitle.SetTitle))]
     public static void SetTitle(ref string title)
     {
-        if (!Config.Translation.Value || Plugin.Trans == null || string.IsNullOrEmpty(title))
+        if (!Config.Translation.Value || TranslationManager.Current == null || string.IsNullOrEmpty(title))
             return;
 
-        title = ResolveMetadataText(Plugin.Trans.Titles, TranslationPaths.Titles, title);
+        title = ResolveMetadataText(TranslationManager.Current.Titles, "titles", title);
     }
 
     [HarmonyPrefix]
     [HarmonyPatch(typeof(NovelViewMessageWindow), nameof(NovelViewMessageWindow.SetName))]
     public static void SetName(ref string name)
     {
-        if (!Config.Translation.Value || Plugin.Trans == null || string.IsNullOrEmpty(name))
+        if (!Config.Translation.Value || TranslationManager.Current == null || string.IsNullOrEmpty(name))
             return;
 
-        if (Plugin.Trans.Names.TryGetValue(name, out string tName) && !string.IsNullOrEmpty(tName))
+        if (TranslationManager.Current.Names.TryGetValue(name, out string tName) && !string.IsNullOrEmpty(tName))
         {
             name = tName;
             return;
@@ -434,12 +438,14 @@ public static class TranslationPatch
 
     private static void RequestCurrentNovelTranslation()
     {
+        var trans = TranslationManager.Current;
         if (!Config.Translation.Value
+            || trans == null
             || string.IsNullOrEmpty(NovelId)
-            || Plugin.Trans.Novels.ContainsKey(NovelId))
+            || trans.Novels.ContainsKey(NovelId))
             return;
 
-        Plugin.Trans.RequestNovelTranslation(NovelId);
+        trans.RequestNovelTranslation(NovelId);
     }
 
     private static void ResolveCurrentMessageFallback()
@@ -663,9 +669,11 @@ public static class TranslationPatch
 
             if (Config.Translation.Value)
             {
+                var trans = TranslationManager.Current;
                 if (
                     !string.IsNullOrEmpty(name)
-                    && Plugin.Trans.Names.TryGetValue(name, out string tName)
+                    && trans != null
+                    && trans.Names.TryGetValue(name, out string tName)
                 )
                     name = tName;
 
@@ -801,15 +809,15 @@ public static class TranslationPatch
     )]
     public static void SetLibraryPopup(LibraryNovelPlayPopupController __instance, TextPopup popup)
     {
-        if (!Config.Translation.Value || Plugin.Trans == null || __instance?._model == null || popup == null)
+        if (!Config.Translation.Value || TranslationManager.Current == null || __instance?._model == null || popup == null)
             return;
 
         string title = __instance._model.Title;
         if (!string.IsNullOrEmpty(title) && popup._titleText != null)
         {
             string translatedTitle = ResolveMetadataText(
-                Plugin.Trans.Titles,
-                TranslationPaths.Titles,
+                TranslationManager.Current.Titles,
+                "titles",
                 title
             );
             if (!string.Equals(title, translatedTitle, System.StringComparison.Ordinal))
@@ -820,7 +828,7 @@ public static class TranslationPatch
         if (!string.IsNullOrEmpty(description) && popup._contentText != null)
         {
             string translatedDescription = ResolveMetadataText(
-                Plugin.Trans.Descriptions,
+                TranslationManager.Current.Descriptions,
                 TextClassifier.Dialogue,
                 description
             );
@@ -833,7 +841,7 @@ public static class TranslationPatch
     [HarmonyPatch(typeof(StoryQuestDetailPopup), nameof(StoryQuestDetailPopup.Setup))]
     public static void SetStoryQuestDetail(StoryQuestDetailPopup __instance)
     {
-        if (!Config.Translation.Value || Plugin.Trans == null || __instance?._storyDescription == null)
+        if (!Config.Translation.Value || TranslationManager.Current == null || __instance?._storyDescription == null)
             return;
 
         string description = __instance._storyDescription.text;
@@ -841,7 +849,7 @@ public static class TranslationPatch
             return;
 
         string translated = ResolveMetadataText(
-            Plugin.Trans.Descriptions,
+            TranslationManager.Current.Descriptions,
             TextClassifier.Dialogue,
             description
         );
@@ -856,12 +864,12 @@ public static class TranslationPatch
     )]
     public static void SetConfirmEventStoryPopup(ref string novelName)
     {
-        if (!Config.Translation.Value || Plugin.Trans == null || string.IsNullOrEmpty(novelName))
+        if (!Config.Translation.Value || TranslationManager.Current == null || string.IsNullOrEmpty(novelName))
             return;
 
         novelName = ResolveMetadataText(
-            Plugin.Trans.Titles,
-            TranslationPaths.Titles,
+            TranslationManager.Current.Titles,
+            "titles",
             novelName
         );
     }

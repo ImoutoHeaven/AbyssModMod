@@ -1,6 +1,6 @@
 # AbyssModMod
 
-面向《ドットアビスX》（Dot Abyss X，**Unity `6000.3.8f1` + BepInEx 6 IL2CPP**）的插件项目，在早期剧情翻译基础上深度演进，涵盖完整中文化翻译、上下文 UI 译文、LLM 机翻队列、图像资源替换、剧情体验增强、自动化重开（Auto-SL）、启动前补丁预检与原生 ABI Detour。
+面向《ドットアビスX》（Dot Abyss X，**Unity `6000.3.8f1` + BepInEx 6 IL2CPP**）的插件项目，在早期剧情翻译基础上深度演进，涵盖完整中文化翻译、上下文 UI 译文、LLM 机翻队列、剧情视觉与体验增强、自动化重开（Auto-SL）、启动前补丁预检与原生 ABI Detour。
 
 适用于 **Windows 平台 DMM Game Player 客户端**。
 
@@ -14,7 +14,6 @@
 - [完整配置参考](#完整配置参考)
 - [Auto-SL 与 F6 目标检视器](#auto-sl-与-f6-目标检视器)
 - [机翻预处理（可选）](#机翻预处理可选)
-- [图像资源替换](#图像资源替换)
 - [源码构建与单元测试](#源码构建与单元测试)
 - [常见问题](#常见问题)
 - [许可证与致谢](#许可证与致谢)
@@ -25,32 +24,30 @@
 
 ### 1. 完整中文化翻译体系
 
-- **上游静态译文自动同步**：启动时从 CDN 拉取 `zh_Hans` 翻译包（`manifest/`、`static/`、`names/`、`ui_texts/`、`novels/` 等），内置离线冷却机制，网络异常时自动回退本地缓存。
-- **MasterData 原地翻译**：通过内嵌 `AbyssMod.master_mapping.json` 在 MasterData 写入缓存前直接替换道具、武器、防具、设施、关卡、酒馆、技能等字段。
-- **上下文作用域 UI 翻译**：结合组件层级路径（`ContextualUiTextIndex`）与纯 ASCII 词条路径限定，避免短词/数值标签误翻导致排版错位。
-- **OpenAI 兼容 / 本地 LLM 机翻队列**：支持 `Script`（整幕合并、严格结构校验、分批并行）与 `Sentence`（逐句高/低优先级 FIFO）双模式剧情机翻，内置占位符与富文本标签保护（`__ABYSS_TOKEN_n__`）、速率限制与失败重试。
+- **上游扁平 MD5 清单与静态译文同步**：启动时通过 `ManifestRootURL` 拉取扁平 MD5 清单（`{ "<key>": "<md5>" }`），并从 `DictionaryCDN` 按需下载 `names.json`、`static.json`、`ui_texts.json` 与 `novels/<id>.json`；远端路径与静态缓存目录统一规范化为 BCP-47 `zh-Hans`（`cache/translations/zh-Hans/`）。对未列于清单的临时剧本启用 `60s` 重验证冷却，网络异常或离线时自动保留并回退现有本地缓存。
+- **有界流式读取与可选解密**：`BoundedHttpContentReader` 对所有响应执行 `64 MiB` 流式体积上限（兼容无 `Content-Length` 的分块响应）；`TranslationCryptoHandler` 支持可选前缀标签（`ENC:`）+ Base64 + 重复 UTF-8 XOR 解密，并在透传明文响应时移除陈旧 `Content-Length` / `Content-Encoding` 头。
+- **反射与表达式树 `MasterDataTranslator`**：取代旧版 `AbyssMod.master_mapping.json`，在内存中解析 `static.json` 的 `119` 张 `m_*` 表，并通过动态定位的 `MasterDataStore` 回调钩子配合主线程 `DrainPending()` 队列，在写入缓存后原地替换道具、武器、防具、设施、关卡、酒馆、技能等字符串字段。
+- **高性能上下文 UI 翻译（`UiTextIndex`）**：优先 `O(1)` 精确 `transformPath` 匹配，其次按路径段数分桶并以 `ReadOnlySpan<char>` 逐段匹配 `*` 通配路径（无路径正则）；支持 `{0}`/`{1}` 占位符模板（字面锚点预检查 + `25ms` `Regex` 超时保护）；全局字面量回退仅针对无歧义且包含日文/CJK 字符的文本生效，纯 ASCII 与符号词条（如 `Lv`、`Lv.`、`×`）严格限定路径匹配。
+- **OpenAI 兼容 / 本地 LLM 机翻队列**：支持 `Script`（整幕合并、严格结构校验、分批并行）与 `Sentence`（逐句高/低优先级 FIFO）双模式剧情机翻，内置占位符与富文本标签保护（`__ABYSS_TOKEN_n__`）、速率限制与失败重试；**既有 LLM 缓存（`cache/translations/other/`）与收集目录（`dump/`）完全保留，不受静态缓存切换影响**。
 - **中文字体回退与 Unity 6 排版修复**：默认加载 `fonts/ttcuyuanj` 作为 TMP 字体回退；`EasyLayoutTextPatch` 仅对宽度受限的垂直 `BaseEasyLayoutGroup` 刷新 TMP `m_marginWidth` 与脏标记，避免多行技能描述被截断或产生孤立 `m_isLayoutDirty` 导致对话记录气泡变白。
 
-### 2. 图像资源替换
+### 2. 剧情视觉与视听体验增强
 
-- 通过 `cache/replacements/active/manifest.json`（Manifest v1）支持 **UI Sprite**、**Sprite 名称**与**剧情背景**替换。
-- 采用 `active` / `pending` / `.active-backup` 原子快照晋升布局（`ImageReplacementCacheLayout`），同步过程不会直接修改当前正在使用的 `active` 目录，下次启动时安全切换。
-
-### 3. 剧情与视听体验增强
-
+- **`NovelLive2DPatch` 动态马赛克移除与眼镜隐藏**：通过 `forceRenderingOff = true` 隐藏 `Mosaic*` `MeshRenderer`，并将非马赛克 `Abyss/Live2DUnlit` 材质 `renderQueue` 从 `2502` 临时恢复到 `shader.renderQueue`（渲染结束/释放时完整还原）；可选 `[General] HideNovelGlasses = true` 隐藏名称含 `glasses` 的 Live2D 组件。
 - **剧情 Live2D 滚轮缩放**：按住 `Ctrl` 滚动鼠标滚轮无级调整缩放倍率（范围 `0.1`–`10.0`，步进 `0.01`），延迟自动保存至配置。
-- **语音打断控制**（`F9`）：可切换进入下一段无声文本时是否中断当前角色语音。
-- **动态马赛克 / 音量提醒 / 标题动画**：均可在配置中独立开关。
+- **`NovelStageVolume` R18 场景后期滤镜开关（`F7`）**：定期定位并控制 `PostProcessVolume` 组件的 `enabled` 状态，可通过 `[General] NovelStageVolume` 或快捷键 `F7` 实时切换，卸载时还原原始状态。
+- **`EnhancePatch` 网络超时下限保护**：对 `UnityWebRequest.timeout` Setter 施加工厂下限——当 `0 < timeout < 60` 时提升为 `60` 秒，同时严格保留 `0`（大 AssetBundle 无限超时）与 `>= 60` 的设置；另支持音量提醒、标题动画与语音打断（`F9`）独立开关。
 
-### 4. 自动化重开（Auto-SL）与探针
+### 3. 自动化重开（Auto-SL）与探针
 
 - **普通关卡 / 灾厄（Disaster）/ 挂机探索（Idle Exploration）**：支持 `IsRare` / `Rarity` / `IsRareOrRarity` / `IsRareAndRarity`、装备类型过滤（`Weapon` / `Armor` / `Accessory`），以及精确或同族 `+` 装备 ID 目标（`NormalExactTargets`）。
 - **深渊禁踏领域 Nether1（`BattleQuestType=110`）& Nether2（`BattleQuestType=111`）**：支持按层数区间的战斗 / 精英 / Boss 分层策略、最低装备 Rank 过滤（`0..7`）、装备袋类型过滤（8 种武器 + `Mail`/`Cloak`/`WorkWear`/`Accessory`）与指定物品保留白名单（`AND` / `OR`）。
 - **酒馆（Tavern）首轮 Auto-SL**：仅接受 5% All 卡（`off` / `cook` / `waitress` / `drink`）。
 - **结算探针与目标检视**：`BattleSessionProbe` 输出 `[F11][SettlementProbe]` 结算与补全日志（覆盖全部 `CreateStageResults` 实现）；`F6` 在关卡掉落预览装备详情中查看 MasterData ID 与推荐 `NormalExactTargets` token。
 
-### 5. 架构健壮性
+### 4. 严格下三角架构与健壮性
 
+- **严格下三角分层**：全仓遵循 `Models`（Tier 0）→ `Logger`（Tier 0.5）→ 纯 BCL 策略/索引/协议（Tier 1）→ `Config`（Tier 1.5）→ `Services`（Tier 2）→ 独立 `Patches`（Tier 3）→ 补丁编排（Tier 3.5）→ `Core/Plugin`、`Hotkey`、`ConfigAutoReload`（Tier 4），由单元测试 `ArchitectureLayeringTests` 强制守卫零上行违例与零多文件循环依赖。
 - **启动前补丁预检**：`PatchManager.Preflight()` 与 `PatchInstallPlan` 同源，校验所有补丁目标与注册完整性后再安装。
 - **Windows x64 原生 ABI Detour**：对 `StartQuestAsync`、`TitleMovie`、`NovelLogAdd` 等含 `CancellationToken` 的关键接口采用原生 ABI detour，避免 Harmony IL2CPP 崩溃与 Dobby 重复 hook。
 - **配置文件热重载**：每 `0.25s` 检测 `AbyssMod.cfg` 变更，连续两次读到稳定文件状态后自动调用 BepInEx `Reload()`。
@@ -72,26 +69,23 @@
 ├── ドットアビス.exe
 ├── BepInEx/
 │   ├── config/
-│   │   └── AbyssMod.cfg             # 首次启动自动生成
-│   ├── LogOutput.log                # 运行与诊断日志
+│   │   └── AbyssMod.cfg               # 首次启动自动生成
+│   ├── LogOutput.log                  # 运行与诊断日志
 │   └── plugins/AbyssMod/
 │       ├── AbyssMod.dll
 │       ├── Utility.dll
 │       ├── fonts/
-│       │   └── ttcuyuanj            # TMP 中文字体 AssetBundle
+│       │   └── ttcuyuanj              # TMP 中文字体 AssetBundle
 │       ├── cache/
-│       │   ├── translations/        # 上游译文缓存
-│       │   │   ├── manifest/
-│       │   │   ├── static/
-│       │   │   ├── names/
-│       │   │   ├── ui_texts/
-│       │   │   ├── novels/
-│       │   │   ├── add-on/          # 本地人工覆盖（不从 CDN 覆盖）
-│       │   │   └── other/           # 本地机翻缓存与待翻队列
-│       │   └── replacements/
-│       │       ├── active/          # 当前生效的图像替换与 manifest.json
-│       │       └── pending/         # 下次启动待晋升快照（含 .ready）
-│       └── dump/                    # 未翻日文原文收集目录
+│       │   └── translations/
+│       │       ├── zh-Hans/           # 上游静态译文缓存（BCP-47 目录）
+│       │       │   ├── manifest.index.json
+│       │       │   ├── names.json
+│       │       │   ├── static.json
+│       │       │   ├── ui_texts.json
+│       │       │   └── novels/
+│       │       └── other/             # 本地 LLM 机翻缓存与待翻队列（保留）
+│       └── dump/                      # 未翻日文原文收集目录（保留）
 ```
 
 ---
@@ -101,6 +95,7 @@
 | 快捷键 | 功能 |
 | ------ | ---- |
 | `F6` | 在 Normal / Idle Exploration / 活动关卡掉落预览的装备详情中，显示 MasterData ID 与推荐的 `NormalExactTargets` token |
+| `F7` | 开启 / 关闭 R18 场景后期滤镜（`NovelStageVolume`），切换时弹出提示 |
 | `F8` | 开启 / 关闭游戏内翻译，并刷新当前剧情文本 |
 | `F9` | 开启 / 关闭剧情语音打断 |
 | `F10` | 手动立即重载 `AbyssMod.cfg`（含 Live2D 缩放倍率） |
@@ -119,7 +114,9 @@
 
 | 配置项 | 默认值 | 说明 |
 | ------ | ------ | ---- |
-| `DynamicMosaic` | `false` | 是否启用游戏内动态马赛克 |
+| `DynamicMosaic` | `false` | 是否启用游戏内动态马赛克（`false` 时由 `NovelLive2DPatch` 隐藏并恢复 `renderQueue`） |
+| `HideNovelGlasses` | `false` | 是否在剧情 Live2D 中隐藏名称包含 `glasses` 的眼镜组件 |
+| `NovelStageVolume` | `true` | 是否启用 R18 场景 `PostProcessVolume` 后期滤镜（可按 `F7` 实时切换） |
 | `SoundCaution` | `false` | 是否启用进入游戏时的音量提醒弹窗 |
 | `VoiceInterruption` | `false` | 剧情中播放下一段无声文本时是否中断当前角色语音 |
 | `TitleMovie` | `true` | 是否开启进入游戏时的标题动画 |
@@ -193,8 +190,11 @@ NetherPreserveItemIds = 200003,200004,200005,200006
 | 配置项 | 默认值 | 说明 |
 | ------ | ------ | ---- |
 | `Enabled` | `true` | 是否开启游戏内翻译 |
-| `CDN` | `https://raw.githubusercontent.com/anosu/dotabyss-translation/refs/heads/main/translations` | 远程翻译仓库 CDN；留空则仅使用本地缓存与机翻 |
-| `Language` | `zh_Hans` | 上游翻译语言（由 `UpstreamTranslationPolicy` 固定为 `zh_Hans`） |
+| `DictionaryCDN` | `https://translation.ntr.best/dotabyss` | 远程静态字典 CDN 根地址（自动规范化为 BCP-47 语言子路径，须为合法 `http://` 或 `https://` 绝对 URI；修改后建议重启游戏或下次加载生效） |
+| `ManifestRootURL` | `https://yaku.ntr.best/api/projects/dotabyss/manifest` | 远程扁平 MD5 清单端点根地址（须为合法 `http://` 或 `https://` 绝对 URI；修改后建议重启游戏或下次加载生效） |
+| `Language` | `zh_Hans` | 翻译语言代码（远端 URL 与静态缓存目录自动规范化为 BCP-47 `zh-Hans`） |
+
+> 升级提示：旧版 `[Translation]` 下的 `CDN` 键已废弃；沿用新键名 `DictionaryCDN` 与 `ManifestRootURL` 后，旧 `AbyssMod.cfg` 会自动绑定新默认值，无需手动清理。
 
 ### `[Translation.Crypto]`
 
@@ -263,14 +263,6 @@ TimeoutSeconds = 90
 
 ---
 
-## 图像资源替换
-
-在 `BepInEx/plugins/AbyssMod/cache/replacements/active/` 下放置图片文件与 `manifest.json`（`version: 1`）：
-- 支持 `novelBackgrounds`、`spriteNames`、`uiComponents` 三类映射规则。
-- 若使用外部同步流程，先写入临时目录并经 `pending/.ready` 发布，下次启动时由 `ImageReplacementCacheLayout.PromotePendingIfReady()` 原子晋升到 `active/`。
-
----
-
 ## 源码构建与单元测试
 
 ### 环境要求
@@ -287,7 +279,7 @@ dotnet build AbyssMod/AbyssMod.csproj -c Release
 
 ### 运行单元测试（无需启动游戏）
 
-`AbyssMod.Tests` 为纯 C# xUnit 测试套件，覆盖策略解析、协议校验、排版策略、补丁预检等核心逻辑：
+`AbyssMod.Tests` 为纯 C# xUnit 测试套件，覆盖策略解析、有界 HTTP 读取与加解密、`UiTextIndex` 匹配规则、排版策略、补丁预检，以及强制守卫严格下三角分层的 `ArchitectureLayeringTests`：
 
 ```bash
 ABYSS_GAME_DIR=/path/to/dotabyss_x_cl DOTNET_ROLL_FORWARD=Major dotnet test AbyssMod.Tests/AbyssMod.Tests.csproj -c Release
@@ -298,11 +290,11 @@ ABYSS_GAME_DIR=/path/to/dotabyss_x_cl DOTNET_ROLL_FORWARD=Major dotnet test Abys
 ```text
 AbyssModMod/
 ├── AbyssMod/
-│   ├── Core/         # 配置、热重载、快捷键、上游策略、日志
-│   ├── Models/       # 清单与数据模型
-│   ├── Patches/      # Harmony 补丁、预检、原生 ABI Detour、EasyLayoutTextPatch
-│   └── Services/     # 翻译、机翻队列、Auto-SL 策略、图像替换、TMP 辅助
-└── AbyssMod.Tests/   # net8.0 xUnit 单元测试
+│   ├── Core/         # 配置、热重载、快捷键、日志、插件组合根
+│   ├── Models/       # 叶子数据模型
+│   ├── Patches/      # Harmony 补丁、预检、原生 ABI Detour、NovelLive2DPatch、EasyLayoutTextPatch
+│   └── Services/     # 上游静态缓存、UiTextIndex、MasterDataTranslator、机翻队列、Auto-SL 策略、NovelStageVolumeController
+└── AbyssMod.Tests/   # net8.0 xUnit 单元测试（含 ArchitectureLayeringTests）
 ```
 
 ---
@@ -310,7 +302,7 @@ AbyssModMod/
 ## 常见问题
 
 - **启动时找不到补丁目标或报错**：查看 `BepInEx/LogOutput.log` 中 `PatchManager.Preflight()` 与 `[AbyssMod install]` 日志，确认游戏版本与插件版本匹配。
-- **修改 `AbyssMod.cfg` 后未立即生效**：等待 `0.5s` 自动重载，或按 `F10` 手动重载；`F11` 日志会打印当前生效的 Auto-SL 策略摘要。
+- **修改 `AbyssMod.cfg` 后未立即生效**：等待 `0.5s` 自动重载，或按 `F10` 手动重载；`DictionaryCDN` 与 `ManifestRootURL` 变更在重启游戏或下次重新加载译文时生效；`F11` 日志会打印当前生效的 Auto-SL 策略摘要。
 - **Auto-SL 排障**：在 `BepInEx/LogOutput.log` 中搜索 `[F11][BattleAutoSL]`、`[F11][NetherAutoSL]`、`[F11][SettlementProbe]`、`[F6][EquipmentTarget]`。
 - **如何隐藏控制台**：在 `BepInEx/config/BepInEx.cfg` 中将 `[Logging.Console] Enabled` 设为 `false`。
 

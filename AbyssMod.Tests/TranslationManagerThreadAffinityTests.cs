@@ -27,7 +27,7 @@ public class TranslationManagerThreadAffinityTests
             StringComparison.Ordinal
         );
         var end = source.IndexOf(
-            "private async Task<Dictionary<string, string>> BuildLocalAddOnFallbackAsync",
+            "private static Dictionary<string, string> BuildFallbackDictionary",
             start,
             StringComparison.Ordinal
         );

@@ -24,7 +24,7 @@ public static class TextTranslator
         if (string.IsNullOrEmpty(text))
             return text;
 
-        var trans = Plugin.Trans;
+        var trans = TranslationManager.Current;
         var names = trans?.Names;
         var texts = trans?.Texts;
 

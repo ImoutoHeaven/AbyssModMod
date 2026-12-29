@@ -27,6 +27,7 @@ public class Hotkey : MonoBehaviour
             Toast.Warn(pendingToast.Title, pendingToast.Message);
 
         ConfigAutoReload.Update(Time.unscaledTime);
+        MasterDataTranslationPatch.DrainPending();
         NovelLive2DPatch.UpdateNovelLive2DScale();
         NovelStageVolumeController.Update();
         BattleSessionAutoSL.Update();

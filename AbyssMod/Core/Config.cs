@@ -26,8 +26,6 @@ namespace AbyssMod
             + "- Red=4\n"
             + "- UniqueWeapon=5";
 
-        private static bool _enforcingUpstreamTranslationPolicy;
-
 #if DEBUG
         #region Debug
         public static ConfigEntry<bool> Offline;
@@ -68,7 +66,8 @@ namespace AbyssMod
 
         #region Translation
         public static ConfigEntry<bool> Translation;
-        public static ConfigEntry<string> TranslationCDN;
+        public static ConfigEntry<string> DictionaryCDN;
+        public static ConfigEntry<string> ManifestRootURL;
         public static ConfigEntry<string> TranslationLanguage;
         public static ConfigEntry<string> TranslationCryptoTag;
         public static ConfigEntry<string> TranslationCryptoKey;
@@ -103,30 +102,48 @@ namespace AbyssMod
         public static void Initialize(ConfigFile configFile)
         {
             BindAllEntries(configFile);
-            EnforceUpstreamTranslationPolicy();
+            ValidateTranslationUrls();
             BindSettingChangedLog(configFile);
         }
 
-        private static void EnforceUpstreamTranslationPolicy()
+        private static void ValidateTranslationUrls()
         {
-            if (_enforcingUpstreamTranslationPolicy)
-                return;
-
-            var resolved = UpstreamTranslationPolicy.Resolve(
-                TranslationCDN.Value,
-                TranslationLanguage.Value
+            string normalizedDict = TranslationPaths.NormalizeHttpBaseUrl(
+                DictionaryCDN.Value,
+                TranslationPaths.DefaultDictionaryCdn,
+                out bool dictFallback
             );
-            _enforcingUpstreamTranslationPolicy = true;
-            try
+            if (dictFallback)
             {
-                if (!string.Equals(TranslationCDN.Value, resolved.Cdn, System.StringComparison.Ordinal))
-                    TranslationCDN.Value = resolved.Cdn;
-                if (!string.Equals(TranslationLanguage.Value, resolved.Language, System.StringComparison.Ordinal))
-                    TranslationLanguage.Value = resolved.Language;
+                Logger.Warn(
+                    $"[Config] Invalid [Translation] DictionaryCDN='{DictionaryCDN.Value}'; "
+                        + $"falling back to '{normalizedDict}'"
+                );
+                DictionaryCDN.Value = normalizedDict;
             }
-            finally
+            else if (!string.Equals(DictionaryCDN.Value, normalizedDict, System.StringComparison.Ordinal))
             {
-                _enforcingUpstreamTranslationPolicy = false;
+                DictionaryCDN.Value = normalizedDict;
+            }
+
+            string normalizedManifest = TranslationPaths.NormalizeHttpBaseUrl(
+                ManifestRootURL.Value,
+                TranslationPaths.DefaultManifestRootUrl,
+                out bool manifestFallback
+            );
+            if (manifestFallback)
+            {
+                Logger.Warn(
+                    $"[Config] Invalid [Translation] ManifestRootURL='{ManifestRootURL.Value}'; "
+                        + $"falling back to '{normalizedManifest}'"
+                );
+                ManifestRootURL.Value = normalizedManifest;
+            }
+            else if (
+                !string.Equals(ManifestRootURL.Value, normalizedManifest, System.StringComparison.Ordinal)
+            )
+            {
+                ManifestRootURL.Value = normalizedManifest;
             }
         }
 
@@ -381,17 +398,23 @@ namespace AbyssMod
                 true,
                 "是否开启游戏内剧情翻译"
             );
-            TranslationCDN = configFile.Bind(
+            DictionaryCDN = configFile.Bind(
                 "Translation",
-                "CDN",
-                UpstreamTranslationPolicy.Cdn,
-                "远程翻译仓库 CDN；留空则仅使用本地缓存与机翻"
+                "DictionaryCDN",
+                TranslationPaths.DefaultDictionaryCdn,
+                "上游静态翻译字典 CDN 根地址（修改后重启生效）"
+            );
+            ManifestRootURL = configFile.Bind(
+                "Translation",
+                "ManifestRootURL",
+                TranslationPaths.DefaultManifestRootUrl,
+                "上游 Yaku 扁平 MD5 清单 API 根地址（修改后重启生效）"
             );
             TranslationLanguage = configFile.Bind(
                 "Translation",
                 "Language",
-                UpstreamTranslationPolicy.Language,
-                "上游翻译语言（固定为 zh_Hans）"
+                TranslationPaths.DefaultLanguage,
+                "翻译语言代码（URL 与静态缓存目录自动规范化为 BCP-47，如 zh-Hans）"
             );
             TranslationCryptoTag = configFile.Bind(
                 "Translation.Crypto",
@@ -514,8 +537,8 @@ namespace AbyssMod
                 );
                 Toast.Info($"[{c.Definition.Section}]", $"{c.Definition.Key} => {c.BoxedValue}");
 
-                if (c == TranslationCDN || c == TranslationLanguage)
-                    EnforceUpstreamTranslationPolicy();
+                if (c == DictionaryCDN || c == ManifestRootURL)
+                    ValidateTranslationUrls();
                 if (c == MTEnabled && MTEnabled.Value)
                     Services.MachineTranslator.WakeQueue();
             };

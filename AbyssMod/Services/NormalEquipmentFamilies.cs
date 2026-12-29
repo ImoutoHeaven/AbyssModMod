@@ -18,6 +18,9 @@ public static class NormalEquipmentContentTypes
     public const int Weapon = 70;
     public const int Armor = 80;
     public const int Accessory = 90;
+
+    public static bool IsSupported(int contentType) =>
+        contentType is Weapon or Armor or Accessory;
 }
 
 public sealed class NormalEquipmentMasterIndex
@@ -75,7 +78,7 @@ public sealed class NormalEquipmentMasterIndex
 
     private static void Validate(NormalEquipmentMasterInfo item)
     {
-        if (!NormalExactDropTarget.TryFormatTypeName(item.ContentType, out _)
+        if (!NormalEquipmentContentTypes.IsSupported(item.ContentType)
             || item.ContentId <= 0
             || item.GroupNo <= 0
             || item.Rank <= 0
