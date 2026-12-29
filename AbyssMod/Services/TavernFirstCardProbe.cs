@@ -50,7 +50,7 @@ internal sealed class TavernFirstCardProbeReport
 
 internal static class TavernFirstCardProbe
 {
-    private static IReadOnlyDictionary<long, IReadOnlyList<TavernCardEffect>> _effectsByCardId;
+    private static TavernCardEffectCatalog _catalog;
 
     public static TavernFirstCardProbeReport Parse(TavernExecWorkResponseEntity response)
     {
@@ -66,7 +66,7 @@ internal static class TavernFirstCardProbe
                 response.tavern_daily_card.selected_count
             );
         }
-        if (!TryGetMasterEffects(out var effectsByCardId, out string error))
+        if (!TryGetMasterCatalog(out TavernCardEffectCatalog catalog, out string error))
         {
             return Error(
                 error,
@@ -87,10 +87,10 @@ internal static class TavernFirstCardProbe
                     response.tavern_daily_card.selected_count
                 );
             }
-            if (!effectsByCardId.TryGetValue(serverCard.m_tavern_card_id, out var effects))
+            if (!catalog.TryResolveCardEffects(serverCard.m_tavern_card_id, out var effects, out string cardError))
             {
                 return Error(
-                    $"missing-m-tavern-card:{serverCard.m_tavern_card_id}",
+                    cardError,
                     response.tavern_daily_card.worked_count,
                     response.tavern_daily_card.selected_count
                 );
@@ -108,14 +108,14 @@ internal static class TavernFirstCardProbe
         );
     }
 
-    private static bool TryGetMasterEffects(
-        out IReadOnlyDictionary<long, IReadOnlyList<TavernCardEffect>> effectsByCardId,
+    private static bool TryGetMasterCatalog(
+        out TavernCardEffectCatalog catalog,
         out string error
     )
     {
-        if (_effectsByCardId != null)
+        if (_catalog != null)
         {
-            effectsByCardId = _effectsByCardId;
+            catalog = _catalog;
             error = string.Empty;
             return true;
         }
@@ -126,9 +126,9 @@ internal static class TavernFirstCardProbe
             MTavernCards[] cards = store?.GetCache<MTavernCards>();
             MTavernCardEffects[] effects = store?.GetCache<MTavernCardEffects>();
             if (cards == null || cards.Length == 0)
-                return Missing(out effectsByCardId, out error, "missing-m-tavern-cards-cache");
+                return Missing(out catalog, out error, "missing-m-tavern-cards-cache");
             if (effects == null || effects.Length == 0)
-                return Missing(out effectsByCardId, out error, "missing-m-tavern-card-effects-cache");
+                return Missing(out catalog, out error, "missing-m-tavern-card-effects-cache");
 
             var effectsById = new Dictionary<long, TavernCardEffect>();
             for (int i = 0; i < effects.Length; i++)
@@ -143,61 +143,64 @@ internal static class TavernFirstCardProbe
                 );
             }
 
-            var loaded = new Dictionary<long, IReadOnlyList<TavernCardEffect>>();
+            var cardRows = new List<TavernCardMasterRow>(cards.Length);
             for (int i = 0; i < cards.Length; i++)
             {
                 MTavernCards row = cards[i];
                 if (row == null)
                     continue;
-
-                int[] effectIds =
-                [
+                cardRows.Add(new TavernCardMasterRow(
+                    row.id,
                     row.m_tavern_card_effect_id_1,
                     row.m_tavern_card_effect_id_2,
-                    row.m_tavern_card_effect_id_3,
-                ];
-                var cardEffects = new List<TavernCardEffect>(effectIds.Length);
-                foreach (int effectId in effectIds)
-                {
-                    if (effectId == 0)
-                        continue;
-                    if (!effectsById.TryGetValue(effectId, out TavernCardEffect effect))
-                    {
-                        return Missing(
-                            out effectsByCardId,
-                            out error,
-                            $"missing-m-tavern-card-effect:{effectId}:card={row.id}"
-                        );
-                    }
-                    cardEffects.Add(effect);
-                }
-                loaded[row.id] = cardEffects;
+                    row.m_tavern_card_effect_id_3
+                ));
             }
 
-            _effectsByCardId = loaded;
-            effectsByCardId = _effectsByCardId;
+            TavernCardEffectCatalog built = TavernCardEffectCatalog.Build(
+                cardRows,
+                effectsById,
+                out error
+            );
+            if (built == null)
+            {
+                catalog = null;
+                return false;
+            }
+
+            _catalog = built;
+            catalog = _catalog;
             error = string.Empty;
             Logger.Info(
                 $"[F11][TavernAutoSL] master catalog loaded, cards={cards.Length}, "
-                    + $"effects={effects.Length}"
+                    + $"effects={effects.Length}, validCards={catalog.EffectsByCardId.Count}, "
+                    + $"unresolvedCards={catalog.MissingEffectByCardId.Count}"
             );
+            if (catalog.MissingEffectByCardId.Count > 0)
+            {
+                Logger.Warn(
+                    $"[F11][TavernAutoSL] skipped {catalog.MissingEffectByCardId.Count} "
+                        + $"master card(s) with unresolved effect IDs: "
+                        + $"{catalog.FormatUnresolvedSummary()}"
+                );
+            }
             return true;
         }
         catch (Exception ex)
         {
-            effectsByCardId = null;
+            catalog = null;
             error = $"tavern-master-load-error:{ex.GetType().Name}:{ex.Message}";
             return false;
         }
     }
 
     private static bool Missing(
-        out IReadOnlyDictionary<long, IReadOnlyList<TavernCardEffect>> effectsByCardId,
+        out TavernCardEffectCatalog catalog,
         out string error,
         string detail
     )
     {
-        effectsByCardId = null;
+        catalog = null;
         error = detail;
         return false;
     }

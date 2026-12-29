@@ -1,3 +1,5 @@
+#nullable enable
+
 using System;
 using System.Collections.Generic;
 
@@ -34,6 +36,125 @@ public readonly record struct TavernCardEffect
         TargetType = targetType;
         EffectType = effectType;
         EffectParam = effectParam;
+    }
+}
+
+public readonly record struct TavernCardMasterRow(
+    long Id,
+    int EffectId1,
+    int EffectId2,
+    int EffectId3
+);
+
+public sealed class TavernCardEffectCatalog
+{
+    public IReadOnlyDictionary<long, IReadOnlyList<TavernCardEffect>> EffectsByCardId { get; }
+    public IReadOnlyDictionary<long, int> MissingEffectByCardId { get; }
+
+    private TavernCardEffectCatalog(
+        IReadOnlyDictionary<long, IReadOnlyList<TavernCardEffect>> effectsByCardId,
+        IReadOnlyDictionary<long, int> missingEffectByCardId
+    )
+    {
+        EffectsByCardId = effectsByCardId;
+        MissingEffectByCardId = missingEffectByCardId;
+    }
+
+    public static TavernCardEffectCatalog? Build(
+        IReadOnlyList<TavernCardMasterRow> cards,
+        IReadOnlyDictionary<long, TavernCardEffect> effectsById,
+        out string error
+    )
+    {
+        if (cards == null || cards.Count == 0)
+        {
+            error = "missing-m-tavern-cards-cache";
+            return null;
+        }
+        if (effectsById == null || effectsById.Count == 0)
+        {
+            error = "missing-m-tavern-card-effects-cache";
+            return null;
+        }
+
+        var loaded = new Dictionary<long, IReadOnlyList<TavernCardEffect>>();
+        var missingByCard = new Dictionary<long, int>();
+        for (int i = 0; i < cards.Count; i++)
+        {
+            TavernCardMasterRow row = cards[i];
+            int[] effectIds = [row.EffectId1, row.EffectId2, row.EffectId3];
+            var cardEffects = new List<TavernCardEffect>(effectIds.Length);
+            int? missingEffectId = null;
+            foreach (int effectId in effectIds)
+            {
+                if (effectId == 0)
+                    continue;
+                if (!effectsById.TryGetValue(effectId, out TavernCardEffect effect))
+                {
+                    missingEffectId = effectId;
+                    break;
+                }
+                cardEffects.Add(effect);
+            }
+
+            if (missingEffectId.HasValue)
+            {
+                loaded.Remove(row.Id);
+                missingByCard[row.Id] = missingEffectId.Value;
+            }
+            else
+            {
+                missingByCard.Remove(row.Id);
+                loaded[row.Id] = cardEffects;
+            }
+        }
+
+        error = string.Empty;
+        return new TavernCardEffectCatalog(loaded, missingByCard);
+    }
+
+    public bool TryResolveCardEffects(
+        long masterCardId,
+        out IReadOnlyList<TavernCardEffect> effects,
+        out string error
+    )
+    {
+        if (MissingEffectByCardId.TryGetValue(masterCardId, out int missingEffectId))
+        {
+            effects = Array.Empty<TavernCardEffect>();
+            error = $"missing-m-tavern-card-effect:{missingEffectId}:card={masterCardId}";
+            return false;
+        }
+        if (EffectsByCardId.TryGetValue(masterCardId, out var resolved))
+        {
+            effects = resolved;
+            error = string.Empty;
+            return true;
+        }
+
+        effects = Array.Empty<TavernCardEffect>();
+        error = $"missing-m-tavern-card:{masterCardId}";
+        return false;
+    }
+
+    public string FormatUnresolvedSummary(int maxSamples = 5)
+    {
+        int limit = Math.Max(0, maxSamples);
+        if (MissingEffectByCardId.Count == 0 || limit == 0)
+            return "none";
+
+        var samples = new List<string>(Math.Min(limit, MissingEffectByCardId.Count));
+        foreach (var entry in MissingEffectByCardId)
+        {
+            if (samples.Count >= limit)
+                break;
+            samples.Add($"card={entry.Key}:effect={entry.Value}");
+        }
+
+        string suffix = MissingEffectByCardId.Count > samples.Count
+            ? $", ... (+{MissingEffectByCardId.Count - samples.Count} more)"
+            : string.Empty;
+        return string.Join(", ", samples) + suffix;
     }
 }
 
@@ -79,7 +200,7 @@ public static class TavernFirstCardAutoSLPolicy
 
     public static bool IsFirstCardTurn(int selectedCount) => selectedCount == 0;
 
-    public static bool TryParseTarget(string configured, out TavernFirstCardTarget target)
+    public static bool TryParseTarget(string? configured, out TavernFirstCardTarget target)
     {
         string value = configured?.Trim() ?? string.Empty;
         if (value.Equals("off", StringComparison.OrdinalIgnoreCase))

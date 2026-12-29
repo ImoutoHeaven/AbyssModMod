@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using AbyssMod.Services;
 using Xunit;
 
@@ -115,5 +116,97 @@ public class TavernFirstCardAutoSLPolicyTests
 
         Assert.False(evaluation.ShouldRetry);
         Assert.Equal(7001, Assert.Single(evaluation.Matches).MasterCardId);
+    }
+
+    [Fact]
+    public void Catalog_isolates_unrelated_dangling_effect_and_resolves_valid_cards()
+    {
+        var effectsById = new Dictionary<long, TavernCardEffect>
+        {
+            [1] = new(targetType: 0, effectType: 20, effectParam: 1),
+            [2] = new(targetType: 1, effectType: 10, effectParam: 50),
+        };
+        TavernCardMasterRow[] cards =
+        [
+            new(Id: 7001, EffectId1: 1, EffectId2: 2, EffectId3: 0),
+            new(Id: 21000, EffectId1: 100, EffectId2: 0, EffectId3: 0),
+        ];
+
+        TavernCardEffectCatalog? catalog = TavernCardEffectCatalog.Build(
+            cards,
+            effectsById,
+            out string buildError
+        );
+
+        Assert.NotNull(catalog);
+        Assert.Empty(buildError);
+        Assert.True(catalog.TryResolveCardEffects(7001, out var validEffects, out string validError));
+        Assert.Empty(validError);
+        Assert.Equal(2, validEffects.Count);
+        Assert.Equal(20, validEffects[0].EffectType);
+        Assert.Equal(10, validEffects[1].EffectType);
+        Assert.Contains("card=21000:effect=100", catalog.FormatUnresolvedSummary());
+    }
+
+    [Fact]
+    public void Catalog_returns_exact_missing_effect_error_when_dealt_card_references_missing_effect()
+    {
+        var effectsById = new Dictionary<long, TavernCardEffect>
+        {
+            [1] = new(targetType: 0, effectType: 20, effectParam: 1),
+        };
+        TavernCardMasterRow[] cards =
+        [
+            new(Id: 21000, EffectId1: 1, EffectId2: 100, EffectId3: 0),
+        ];
+
+        TavernCardEffectCatalog? catalog = TavernCardEffectCatalog.Build(
+            cards,
+            effectsById,
+            out string buildError
+        );
+
+        Assert.NotNull(catalog);
+        Assert.Empty(buildError);
+        Assert.False(catalog.TryResolveCardEffects(21000, out var effects, out string cardError));
+        Assert.Empty(effects);
+        Assert.Equal("missing-m-tavern-card-effect:100:card=21000", cardError);
+    }
+
+    [Fact]
+    public void Catalog_preserves_missing_cache_and_missing_card_errors()
+    {
+        var effectsById = new Dictionary<long, TavernCardEffect>
+        {
+            [1] = new(targetType: 0, effectType: 20, effectParam: 1),
+        };
+        TavernCardMasterRow[] cards =
+        [
+            new(Id: 7001, EffectId1: 1, EffectId2: 0, EffectId3: 0),
+        ];
+
+        Assert.Null(
+            TavernCardEffectCatalog.Build([], effectsById, out string emptyCardsError)
+        );
+        Assert.Equal("missing-m-tavern-cards-cache", emptyCardsError);
+
+        Assert.Null(
+            TavernCardEffectCatalog.Build(
+                cards,
+                new Dictionary<long, TavernCardEffect>(),
+                out string emptyEffectsError
+            )
+        );
+        Assert.Equal("missing-m-tavern-card-effects-cache", emptyEffectsError);
+
+        TavernCardEffectCatalog? catalog = TavernCardEffectCatalog.Build(
+            cards,
+            effectsById,
+            out string buildError
+        );
+        Assert.NotNull(catalog);
+        Assert.Empty(buildError);
+        Assert.False(catalog.TryResolveCardEffects(99999, out _, out string missingCardError));
+        Assert.Equal("missing-m-tavern-card:99999", missingCardError);
     }
 }
