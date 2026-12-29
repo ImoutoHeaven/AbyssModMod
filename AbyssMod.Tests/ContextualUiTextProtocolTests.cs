@@ -86,6 +86,55 @@ public class ContextualUiTextProtocolTests
     }
 
     [Fact]
+    public void Pure_ascii_source_stays_path_scoped_and_does_not_promote_globally()
+    {
+        var index = new ContextualUiTextIndex(
+            new Dictionary<string, Dictionary<string, string>>
+            {
+                ["Popup_Character_SortFilter/RootUI/Sort/Lv/Text"] = new() { ["Lv"] = "等级" },
+                ["*/SortFilter/Lv/Text"] = new() { ["Lv"] = "等级" },
+                ["Root/Party/Text"] = new() { ["編成"] = "编队" },
+            }
+        );
+
+        Assert.True(
+            index.TryTranslate("Popup_Character_SortFilter/RootUI/Sort/Lv/Text", "Lv", out var exact)
+        );
+        Assert.Equal("等级", exact);
+        Assert.True(index.TryTranslate("TavernTop/SortFilter/Lv/Text", "Lv", out var wildcard));
+        Assert.Equal("等级", wildcard);
+        Assert.False(
+            index.TryTranslate(
+                "Party/UICanvas/RootUI/UIGroup/PartyTop/Party/Party1/Party1/Thumbnail_SDChara/RootUI/Contents/Set/Front/Lower/Lv/Text",
+                "Lv",
+                out _
+            )
+        );
+        Assert.False(index.TryTranslate("", "Lv", out _));
+        Assert.True(index.TryTranslate("Root/Unknown/Text", "編成", out var cjkUnique));
+        Assert.Equal("编队", cjkUnique);
+    }
+
+    [Fact]
+    public void Pure_ascii_pattern_stays_path_scoped_while_cjk_pattern_promotes_globally()
+    {
+        var index = new ContextualUiTextIndex(
+            new Dictionary<string, Dictionary<string, string>>
+            {
+                ["Root/Status/Lv"] = new() { ["Lv.{0}"] = "等级{0}" },
+                ["Root/Remain"] = new() { ["残り{0}回"] = "剩余{0}次" },
+            }
+        );
+
+        Assert.True(index.TryTranslate("Root/Status/Lv", "Lv.42", out var matched));
+        Assert.Equal("等级42", matched);
+        Assert.False(index.TryTranslate("Root/Unknown/Lv", "Lv.42", out _));
+        Assert.False(index.TryTranslate("", "Lv.42", out _));
+        Assert.True(index.TryTranslate("Root/Unknown/Remain", "残り3回", out var cjkPattern));
+        Assert.Equal("剩余3次", cjkPattern);
+    }
+
+    [Fact]
     public void Protocol_hash_matches_the_recursive_translation_manifest_format()
     {
         var table = new Dictionary<string, Dictionary<string, string>>

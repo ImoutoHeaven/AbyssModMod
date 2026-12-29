@@ -39,6 +39,9 @@ public sealed class ContextualUiTextIndex
                 if (string.IsNullOrEmpty(sourceText) || string.IsNullOrEmpty(translatedText))
                     continue;
 
+                if (!ContainsJapaneseOrCjk(sourceText))
+                    continue;
+
                 if (PlaceholderRegex.IsMatch(sourceText))
                     CollectUnique(
                         uniquePatternTemplates,
@@ -123,6 +126,25 @@ public sealed class ContextualUiTextIndex
 
         unique.Remove(sourceText);
         ambiguous.Add(sourceText);
+    }
+
+    private static bool ContainsJapaneseOrCjk(string text)
+    {
+        foreach (char c in text)
+        {
+            if (
+                c is (>= '\u3040' and <= '\u309F')
+                or (>= '\u30A0' and <= '\u30FF')
+                or (>= '\u31F0' and <= '\u31FF')
+                or (>= '\u3400' and <= '\u4DBF')
+                or (>= '\u4E00' and <= '\u9FFF')
+                or (>= '\uF900' and <= '\uFAFF')
+                or (>= '\uFF66' and <= '\uFF9F')
+            )
+                return true;
+        }
+
+        return false;
     }
 
     private sealed class UiTextPathRules
