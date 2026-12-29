@@ -30,6 +30,7 @@ public class Hotkey : MonoBehaviour
         EnhancePatch.UpdateNovelLive2DScale();
         BattleSessionAutoSL.Update();
         TavernFirstCardAutoSL.Update();
+        Patches.EasyLayoutTextPatch.FlushPending();
 
         if (Input.GetKeyDown(KeyCode.F6) && CanTrigger(KeyCode.F6))
         {

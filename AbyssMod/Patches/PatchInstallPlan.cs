@@ -72,6 +72,7 @@ public static class PatchInstallPlan
             Always(typeof(EventQuestPreviewContextPatch)),
             Always(typeof(QuestPreviewEquipmentDropPopupPatch)),
             Always(typeof(GeneralTextPatch)),
+            Always(typeof(EasyLayoutTextPatch)),
             Always(typeof(MasterDataTranslationPatch)),
 #if DEBUG
             Always(typeof(DebugPatch)),
