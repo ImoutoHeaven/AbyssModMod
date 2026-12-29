@@ -76,10 +76,6 @@ public static class BattleSessionAutoSLRoutingPolicy
 
 public static class BattleSessionAutoSLPolicy
 {
-    public const int WeaponContentType = 70;
-    public const int ArmorContentType = 80;
-    public const int AccessoryContentType = 90;
-
     private const BattleSessionNormalContentTypeFilter SupportedNormalContentTypes =
         BattleSessionNormalContentTypeFilter.Weapon
         | BattleSessionNormalContentTypeFilter.Armor
@@ -274,11 +270,11 @@ public static class BattleSessionAutoSLPolicy
 
         var names = new List<string>();
         if ((contentTypes & BattleSessionNormalContentTypeFilter.Weapon) != 0)
-            names.Add($"Weapon({WeaponContentType})");
+            names.Add($"Weapon({NormalEquipmentContentTypes.Weapon})");
         if ((contentTypes & BattleSessionNormalContentTypeFilter.Armor) != 0)
-            names.Add($"Armor({ArmorContentType})");
+            names.Add($"Armor({NormalEquipmentContentTypes.Armor})");
         if ((contentTypes & BattleSessionNormalContentTypeFilter.Accessory) != 0)
-            names.Add($"Accessory({AccessoryContentType})");
+            names.Add($"Accessory({NormalEquipmentContentTypes.Accessory})");
         return string.Join("|", names);
     }
 
@@ -313,9 +309,9 @@ public static class BattleSessionAutoSLPolicy
 
         BattleSessionNormalContentTypeFilter itemType = item.ContentType switch
         {
-            WeaponContentType => BattleSessionNormalContentTypeFilter.Weapon,
-            ArmorContentType => BattleSessionNormalContentTypeFilter.Armor,
-            AccessoryContentType => BattleSessionNormalContentTypeFilter.Accessory,
+            NormalEquipmentContentTypes.Weapon => BattleSessionNormalContentTypeFilter.Weapon,
+            NormalEquipmentContentTypes.Armor => BattleSessionNormalContentTypeFilter.Armor,
+            NormalEquipmentContentTypes.Accessory => BattleSessionNormalContentTypeFilter.Accessory,
             _ => BattleSessionNormalContentTypeFilter.Any,
         };
         return itemType != BattleSessionNormalContentTypeFilter.Any

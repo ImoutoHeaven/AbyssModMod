@@ -94,12 +94,6 @@ public enum NetherTargetReason
     PreservedNetherItemId = 1,
 }
 
-public enum NetherPreserveMode
-{
-    AND = 0,
-    OR = 1,
-}
-
 public readonly record struct NetherTargetDrop(
     BattleDropItem Drop,
     NetherItemMasterInfo Master,

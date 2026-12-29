@@ -29,7 +29,6 @@
     <Compile Include="..\AbyssMod\Services\ContextualMachineTranslationStore.cs" Link="ContextualMachineTranslationStore.cs" />
     <Compile Include="..\AbyssMod\Services\MasterDataSyncProtocol.cs" Link="MasterDataSyncProtocol.cs" />
     <Compile Include="..\AbyssMod\Services\NovelLive2DScaleState.cs" Link="NovelLive2DScaleState.cs" />
-    <Compile Include="..\AbyssMod\Services\ImageReplacementCacheLayout.cs" Link="ImageReplacementCacheLayout.cs" />
     <Compile Include="..\AbyssMod\Services\UiTranslatedValueCache.cs" Link="UiTranslatedValueCache.cs" />
     <Compile Include="..\AbyssMod\Services\TextCollectionStore.cs" Link="TextCollectionStore.cs" />
     <Compile Include="..\AbyssMod\Services\SafeToast.cs" Link="SafeToast.cs" />
@@ -56,5 +55,11 @@
     <Compile Include="..\AbyssMod\Patches\PatchRegistrationPolicy.cs" Link="PatchRegistrationPolicy.cs" />
     <Compile Include="..\AbyssMod\Patches\StageResultsPatchTargets.cs" Link="StageResultsPatchTargets.cs" />
     <Compile Include="..\AbyssMod\Models\Manifest.cs" Link="Manifest.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\AbyssMod\Services\BoundedHttpContentReader.cs" Link="BoundedHttpContentReader.cs" />
+    <Compile Include="..\AbyssMod\Services\TranslationCryptoHandler.cs" Link="TranslationCryptoHandler.cs" />
+    <Compile Include="..\AbyssMod\Services\UiTextIndex.cs" Link="UiTextIndex.cs" />
   </ItemGroup>
 </Project>

@@ -58,6 +58,49 @@ public static class StageResultsPatchTargets
     public const string EmptyTargetSet = "empty-target-set";
     public const string UnhandledResultType = "unhandled-result-type";
 
+    private static readonly object CachedTargetsLock = new();
+    private static IReadOnlyList<MethodBase>? _cachedTargets;
+
+    /// <summary>
+    /// 缓存启动前校验解析出的结算目标，供动态补丁 TargetMethods 读取，
+    /// 避免补丁类反向依赖 PatchManager。
+    /// </summary>
+    public static void SetCachedTargets(IReadOnlyList<MethodBase> targets)
+    {
+        if (targets == null)
+            throw new ArgumentNullException(nameof(targets));
+
+        lock (CachedTargetsLock)
+        {
+            _cachedTargets = targets.ToArray();
+        }
+    }
+
+    /// <summary>返回缓存的结算目标；若尚未执行启动前校验则抛出异常。</summary>
+    public static IReadOnlyList<MethodBase> GetCachedTargets()
+    {
+        lock (CachedTargetsLock)
+        {
+            if (_cachedTargets == null)
+            {
+                throw new InvalidOperationException(
+                    "[F11][SettlementProbe][Target] outcome=missing-preflight"
+                );
+            }
+
+            return _cachedTargets;
+        }
+    }
+
+    /// <summary>清空缓存的结算目标。</summary>
+    public static void ResetCachedTargets()
+    {
+        lock (CachedTargetsLock)
+        {
+            _cachedTargets = null;
+        }
+    }
+
     /// <summary>
     /// 结算路径是否可以改写 drop_items。默认只读：未登记的类型一律只记录日志。
     /// </summary>

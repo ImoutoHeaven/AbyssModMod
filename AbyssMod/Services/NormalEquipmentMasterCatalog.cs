@@ -44,7 +44,7 @@ internal static class NormalEquipmentMasterCatalog
                 if (row != null)
                     rows.Add(
                         new NormalEquipmentMasterInfo(
-                            BattleSessionAutoSLPolicy.WeaponContentType,
+                            NormalEquipmentContentTypes.Weapon,
                             row.id,
                             row.group_no,
                             row.rank,
@@ -59,7 +59,7 @@ internal static class NormalEquipmentMasterCatalog
                 if (row != null)
                     rows.Add(
                         new NormalEquipmentMasterInfo(
-                            BattleSessionAutoSLPolicy.ArmorContentType,
+                            NormalEquipmentContentTypes.Armor,
                             row.id,
                             row.group_no,
                             row.rank,
@@ -74,7 +74,7 @@ internal static class NormalEquipmentMasterCatalog
                 if (row != null)
                     rows.Add(
                         new NormalEquipmentMasterInfo(
-                            BattleSessionAutoSLPolicy.AccessoryContentType,
+                            NormalEquipmentContentTypes.Accessory,
                             row.id,
                             row.group_no,
                             row.rank,

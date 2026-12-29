@@ -36,9 +36,9 @@ public readonly record struct NormalExactDropTarget(
     {
         typeName = contentType switch
         {
-            BattleSessionAutoSLPolicy.WeaponContentType => "Weapon",
-            BattleSessionAutoSLPolicy.ArmorContentType => "Armor",
-            BattleSessionAutoSLPolicy.AccessoryContentType => "Accessory",
+            NormalEquipmentContentTypes.Weapon => "Weapon",
+            NormalEquipmentContentTypes.Armor => "Armor",
+            NormalEquipmentContentTypes.Accessory => "Accessory",
             _ => string.Empty,
         };
         return typeName.Length != 0;
@@ -120,17 +120,17 @@ public static class NormalExactDropTargetParser
     {
         if (value.Equals("Weapon", StringComparison.OrdinalIgnoreCase))
         {
-            contentType = BattleSessionAutoSLPolicy.WeaponContentType;
+            contentType = NormalEquipmentContentTypes.Weapon;
             return true;
         }
         if (value.Equals("Armor", StringComparison.OrdinalIgnoreCase))
         {
-            contentType = BattleSessionAutoSLPolicy.ArmorContentType;
+            contentType = NormalEquipmentContentTypes.Armor;
             return true;
         }
         if (value.Equals("Accessory", StringComparison.OrdinalIgnoreCase))
         {
-            contentType = BattleSessionAutoSLPolicy.AccessoryContentType;
+            contentType = NormalEquipmentContentTypes.Accessory;
             return true;
         }
 

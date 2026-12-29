@@ -17,6 +17,12 @@ public enum NetherSlTarget
     UniqueWeapon = 5,
 }
 
+public enum NetherPreserveMode
+{
+    AND = 0,
+    OR = 1,
+}
+
 public enum NetherQuestScope
 {
     Unknown = 0,

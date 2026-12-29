@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Absf;
 using AbyssMod.Services;
@@ -10,39 +9,17 @@ using Il2CppInterop.Runtime.Runtime;
 using Il2CppSystem.Threading;
 using Project.Notice;
 using Project.Novel;
-using UnityEngine;
+using UnityEngine.Networking;
 
 namespace AbyssMod.Patches;
 
 /// <summary>
-/// 游戏通用增强补丁：帧率修改 + 跳过大招动画。
+/// 游戏通用增强补丁：音量警告、语音中断、标题动画与网络超时保护。
 /// </summary>
 [HarmonyPatch]
 public static class EnhancePatch
 {
-    private const float NovelLive2DScaleSaveDelay = 1f;
-
-    private static readonly Dictionary<Transform, Vector3> NovelLive2DOriginalScales = new();
-    private static readonly NovelLive2DScaleState NovelLive2DScale = new(
-        NovelLive2DScaleSaveDelay
-    );
     private static int _allowStopVoiceCount;
-
-    [HarmonyPostfix]
-    [HarmonyPatch(typeof(NovelLive2DObject), nameof(NovelLive2DObject.Initialize))]
-    public static void DisableMosaic(NovelLive2DObject __instance)
-    {
-        if (Config.DynamicMosaic.Value)
-            return;
-
-        var drawables = __instance.GetDrawables();
-        if (drawables == null)
-            return;
-
-        foreach (var drawable in drawables)
-            if (drawable.name.StartsWith("Mosaic"))
-                drawable.gameObject.SetActive(false);
-    }
 
     [HarmonyPrefix]
     [HarmonyPatch(
@@ -86,6 +63,14 @@ public static class EnhancePatch
                 _allowStopVoiceCount--;
             }
         }
+    }
+
+    [HarmonyPrefix]
+    [HarmonyPatch(typeof(UnityWebRequest), "set_timeout", new[] { typeof(int) })]
+    public static void ChangeTimeoutLimit(ref int value)
+    {
+        if (value > 0 && value < 60)
+            value = 60;
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -169,85 +154,5 @@ public static class EnhancePatch
         {
             Logger.Error($"[EnhancePatch] DisableTitleMovie native detour failed: {ex}");
         }
-    }
-
-    [HarmonyPostfix]
-    [HarmonyPatch(typeof(NovelLive2DController), nameof(NovelLive2DController.Setup))]
-    public static void BeginNovelLive2DScale(NovelLive2DController __instance)
-    {
-        var root = __instance?._canvasRoot;
-        if (root == null)
-            return;
-
-        if (!NovelLive2DOriginalScales.TryGetValue(root, out var originalScale))
-        {
-            originalScale = root.localScale;
-            NovelLive2DOriginalScales[root] = originalScale;
-        }
-        root.localScale = ScaleNovelLive2D(
-            originalScale,
-            NovelLive2DScale.Current(Config.NovelLive2DScale.Value)
-        );
-    }
-
-    [HarmonyPrefix]
-    [HarmonyPatch(typeof(NovelLive2DController), nameof(NovelLive2DController.Release))]
-    public static void EndNovelLive2DScale(NovelLive2DController __instance)
-    {
-        var root = __instance?._canvasRoot;
-        if (root != null && NovelLive2DOriginalScales.Remove(root, out var originalScale))
-            root.localScale = originalScale;
-    }
-
-    internal static void UpdateNovelLive2DScale()
-    {
-        if (NovelLive2DScale.ShouldSave(Time.unscaledTime))
-            SaveNovelLive2DScale();
-
-        bool controlPressed =
-            Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
-        if (NovelLive2DOriginalScales.Count == 0 || !controlPressed)
-            return;
-
-        if (
-            NovelLive2DScale.TryAdjust(
-                Input.mouseScrollDelta.y,
-                Time.unscaledTime,
-                Config.NovelLive2DScale.Value,
-                out _
-            )
-        )
-            ApplyNovelLive2DScale();
-    }
-
-    internal static void ReloadNovelLive2DScale()
-    {
-        if (NovelLive2DScale.Reload(Config.NovelLive2DScale.Value, out _))
-            ApplyNovelLive2DScale();
-    }
-
-    internal static void FlushNovelLive2DScale()
-    {
-        if (NovelLive2DScale.ShouldSave(float.PositiveInfinity))
-            SaveNovelLive2DScale();
-    }
-
-    private static void ApplyNovelLive2DScale()
-    {
-        float scale = NovelLive2DScale.Current(Config.NovelLive2DScale.Value);
-        foreach (var (root, originalScale) in NovelLive2DOriginalScales)
-            if (root != null)
-                root.localScale = ScaleNovelLive2D(originalScale, scale);
-    }
-
-    private static Vector3 ScaleNovelLive2D(Vector3 originalScale, float scale) =>
-        new(originalScale.x * scale, originalScale.y * scale, originalScale.z);
-
-    private static void SaveNovelLive2DScale()
-    {
-        Config.NovelLive2DScale.Value = NovelLive2DScale.Current(
-            Config.NovelLive2DScale.Value
-        );
-        NovelLive2DScale.MarkSaved();
     }
 }

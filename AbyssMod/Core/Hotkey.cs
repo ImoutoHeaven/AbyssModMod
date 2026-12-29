@@ -27,7 +27,8 @@ public class Hotkey : MonoBehaviour
             Toast.Warn(pendingToast.Title, pendingToast.Message);
 
         ConfigAutoReload.Update(Time.unscaledTime);
-        EnhancePatch.UpdateNovelLive2DScale();
+        NovelLive2DPatch.UpdateNovelLive2DScale();
+        NovelStageVolumeController.Update();
         BattleSessionAutoSL.Update();
         TavernFirstCardAutoSL.Update();
         Patches.EasyLayoutTextPatch.FlushPending();
@@ -53,6 +54,8 @@ public class Hotkey : MonoBehaviour
             }
         }
 
+        CheckToggle(KeyCode.F7, () => Config.NovelStageVolume);
+
         if (Input.GetKeyDown(KeyCode.F8) && CanTrigger(KeyCode.F8))
         {
             Config.Translation.Value = !Config.Translation.Value;
@@ -64,7 +67,7 @@ public class Hotkey : MonoBehaviour
         if (Input.GetKeyDown(KeyCode.F10) && CanTrigger(KeyCode.F10))
         {
             Plugin.ConfigFile.Reload();
-            EnhancePatch.ReloadNovelLive2DScale();
+            NovelLive2DPatch.ReloadNovelLive2DScale();
             ConfigAutoReload.AcknowledgeCurrent();
             Logger.Info("Config reloaded");
         }

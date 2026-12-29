@@ -65,6 +65,7 @@ public static class PatchManager
         // 结算目录只在这里解析一次，安装阶段直接复用；中途失败即整份校验失败。
         StageResultsPatchTargets.Resolution settlement = StageResultsPatchTargets.Resolve(assemblies);
         _settlementResolution = settlement;
+        StageResultsPatchTargets.SetCachedTargets(settlement.Targets.Cast<MethodBase>().ToArray());
         failures.AddRange(settlement.Failures);
         foreach (MethodInfo target in settlement.Targets)
         {
@@ -117,11 +118,7 @@ public static class PatchManager
 
     private static StageResultsPatchTargets.Resolution? _settlementResolution;
 
-    /// <summary>
-    /// 启动前校验解析出的结算目标。安装时直接复用这一份，不重新枚举类型表；
-    /// 若扫描范围（根类型程序集 + 引用它的程序集）已变化，说明目录可能已过期，直接失败。
-    /// </summary>
-    internal static IReadOnlyList<MethodBase> SettlementTargets()
+    private static void ValidateSettlementScope()
     {
         StageResultsPatchTargets.Resolution? cached = _settlementResolution;
         if (cached == null)
@@ -143,7 +140,7 @@ public static class PatchManager
             );
         }
 
-        return cached.Targets.Cast<MethodBase>().ToArray();
+        StageResultsPatchTargets.GetCachedTargets();
     }
 
     /// <summary>
@@ -153,7 +150,7 @@ public static class PatchManager
     public static void Initialize()
     {
         // 结算目录与原生 ABI 目标的校验必须先于第一次安装，否则失败会留下半安装状态。
-        SettlementTargets();
+        ValidateSettlementScope();
         BattleSessionAutoSLPatch.PreparedPlan battleAutoSlPlan = BattleSessionAutoSLPatch.Prepare();
         (IntPtr MethodPointer, IntPtr CtClassPtr) titleMoviePlan =
             EnhancePatch.PrepareTitleMovieDetour();

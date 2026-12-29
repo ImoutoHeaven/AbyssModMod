@@ -7,7 +7,7 @@ public sealed class PreviewEquipmentTargetInspectorTests
 {
     private static PreviewEquipmentTargetSnapshot ForestCloak() =>
         new(
-            BattleSessionAutoSLPolicy.ArmorContentType,
+            NormalEquipmentContentTypes.Armor,
             23010440,
             "森林披风",
             3004,

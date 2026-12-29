@@ -1,6 +1,9 @@
+#nullable enable
+
 using System;
 using System.IO;
 using AbyssMod.Services;
+using BepInEx.Configuration;
 
 namespace AbyssMod;
 
@@ -14,12 +17,21 @@ internal static class ConfigAutoReload
     private const float FailureRetrySeconds = 1.0f;
 
     private static readonly ConfigAutoReloadState State = new();
+    private static ConfigFile? _configFile;
     private static float _nextPollTime;
     private static string _lastReadError = string.Empty;
 
+    public static void Initialize(ConfigFile? configFile)
+    {
+        _configFile = configFile;
+        _nextPollTime = 0f;
+        _lastReadError = string.Empty;
+        AcknowledgeCurrent();
+    }
+
     public static void Update(float unscaledTime)
     {
-        if (unscaledTime < _nextPollTime)
+        if (_configFile == null || unscaledTime < _nextPollTime)
             return;
 
         _nextPollTime = unscaledTime + PollIntervalSeconds;
@@ -36,10 +48,10 @@ internal static class ConfigAutoReload
 
         try
         {
-            Plugin.ConfigFile.Reload();
-            Patches.EnhancePatch.ReloadNovelLive2DScale();
+            _configFile.Reload();
+            Patches.NovelLive2DPatch.ReloadNovelLive2DScale();
             AcknowledgeCurrent();
-            Logger.Info($"[Config] Auto-reloaded: {Plugin.ConfigFile.ConfigFilePath}");
+            Logger.Info($"[Config] Auto-reloaded: {_configFile.ConfigFilePath}");
         }
         catch (Exception ex)
         {
@@ -61,9 +73,16 @@ internal static class ConfigAutoReload
         out string error
     )
     {
+        if (_configFile == null)
+        {
+            stamp = default;
+            error = string.Empty;
+            return false;
+        }
+
         try
         {
-            var file = new FileInfo(Plugin.ConfigFile.ConfigFilePath);
+            var file = new FileInfo(_configFile.ConfigFilePath);
             if (!file.Exists)
             {
                 stamp = default;

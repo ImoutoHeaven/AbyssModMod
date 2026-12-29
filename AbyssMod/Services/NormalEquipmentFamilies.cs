@@ -13,6 +13,13 @@ public readonly record struct NormalEquipmentMasterInfo(
     string Name
 );
 
+public static class NormalEquipmentContentTypes
+{
+    public const int Weapon = 70;
+    public const int Armor = 80;
+    public const int Accessory = 90;
+}
+
 public sealed class NormalEquipmentMasterIndex
 {
     private readonly IReadOnlyDictionary<(int ContentType, long ContentId), NormalEquipmentMasterInfo> _items;

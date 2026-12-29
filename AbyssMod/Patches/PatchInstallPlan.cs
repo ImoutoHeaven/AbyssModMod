@@ -43,11 +43,7 @@ public static class PatchInstallPlan
         var entries = new List<PatchInstallEntry>
         {
             Always(typeof(EnhancePatch)),
-            Conditional(
-                typeof(ImageReplacementPatch),
-                () => Plugin.Images?.Enabled == true,
-                "image-replacement-disabled"
-            ),
+            Always(typeof(NovelLive2DPatch)),
             Always(typeof(TranslationPatch)),
             Always(typeof(ItemPatch)),
             Always(typeof(TavernFirstCardAutoSLPatch)),

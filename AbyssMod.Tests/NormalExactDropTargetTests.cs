@@ -43,7 +43,7 @@ public sealed class NormalExactDropTargetTests
 
         NormalExactDropTarget target = Assert.Single(result.Targets);
         Assert.Equal(long.MaxValue, target.ContentId);
-        Assert.Equal(BattleSessionAutoSLPolicy.WeaponContentType, target.ContentType);
+        Assert.Equal(NormalEquipmentContentTypes.Weapon, target.ContentType);
     }
 
     [Theory]
@@ -94,7 +94,7 @@ public sealed class NormalExactDropTargetTests
 
         NormalExactDropTarget target = Assert.Single(result.Targets);
         Assert.Equal(NormalDropTargetMatchMode.FamilyAtOrAbove, target.MatchMode);
-        Assert.Equal(BattleSessionAutoSLPolicy.ArmorContentType, target.ContentType);
+        Assert.Equal(NormalEquipmentContentTypes.Armor, target.ContentType);
         Assert.Equal(23010440, target.ContentId);
         Assert.Equal("Armor:23010440+", target.Token);
         Assert.Equal("Armor:23010440+", result.Description);
@@ -134,9 +134,9 @@ public sealed class NormalExactDropTargetTests
     }
 
     [Theory]
-    [InlineData("Weapon:91010640+", BattleSessionAutoSLPolicy.WeaponContentType, 91010640L)]
-    [InlineData("Armor:92010640+", BattleSessionAutoSLPolicy.ArmorContentType, 92010640L)]
-    [InlineData("Accessory:93010740+", BattleSessionAutoSLPolicy.AccessoryContentType, 93010740L)]
+    [InlineData("Weapon:91010640+", NormalEquipmentContentTypes.Weapon, 91010640L)]
+    [InlineData("Armor:92010640+", NormalEquipmentContentTypes.Armor, 92010640L)]
+    [InlineData("Accessory:93010740+", NormalEquipmentContentTypes.Accessory, 93010740L)]
     public void Rank_six_and_seven_family_tokens_round_trip_canonically(
         string raw,
         int expectedType,

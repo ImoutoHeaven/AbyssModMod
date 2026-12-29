@@ -27,7 +27,6 @@ public class Plugin : BasePlugin
     public static new ManualLogSource Log;
     public static MonoBehaviour Instance;
     public static TranslationManager Trans;
-    public static ImageReplacementManager Images;
 
     public override void Load()
     {
@@ -45,6 +44,7 @@ public class Plugin : BasePlugin
 
         Log = base.Log;
         ConfigFile = base.Config;
+        Logger.Initialize(Log);
         Log.LogInfo($"Plugin {MyPluginInfo.PLUGIN_GUID} is loaded!");
 
         // 启动前兼容性门：先确认全部已登记补丁目标可解析，再做任何配置副作用与 Harmony 安装。
@@ -67,11 +67,14 @@ public class Plugin : BasePlugin
         );
 
         AddComponent<ToastUI>();
-        AbyssMod.Config.Initialize();
-            Logger.Info(
-                $"[F11] Battle session auto-SL initial state: "
-                + $"{(AbyssMod.Config.BattleSessionAutoSL.Value ? "ON" : "OFF")}"
-            );
+        AbyssMod.Config.Initialize(ConfigFile);
+        ConfigAutoReload.Initialize(ConfigFile);
+        TmpTextHelper.TextChanged = EasyLayoutTextPatch.NotifyTextChanged;
+        NovelStageVolumeController.Initialize();
+        Logger.Info(
+            $"[F11] Battle session auto-SL initial state: "
+            + $"{(AbyssMod.Config.BattleSessionAutoSL.Value ? "ON" : "OFF")}"
+        );
         Instance = AddComponent<Hotkey>();
 
         MasterMapping.Load();
@@ -124,41 +127,14 @@ public class Plugin : BasePlugin
             ),
             AbyssMod.Config.TranslationLanguage.Value
         );
-
-        string replacementCacheRoot = Path.Combine(
-            Paths.PluginPath,
-            MyPluginInfo.PLUGIN_GUID,
-            "cache",
-            "replacements"
-        );
-        var replacementLayout = new ImageReplacementCacheLayout(replacementCacheRoot);
-        try
-        {
-            if (replacementLayout.PromotePendingIfReady())
-                Logger.Info("Activated image replacement update from previous startup.");
-        }
-        catch (Exception e)
-        {
-            Logger.Warn($"Image replacement activation failed; keeping active cache: {e.Message}");
-        }
-
-        Images = new ImageReplacementManager(replacementLayout.ActiveRoot);
-        Images.Initialize();
-
-        var imageCache = new ImageReplacementCache(
-            AbyssMod.Config.TranslationCDN.Value,
-            AbyssMod.Config.TranslationLanguage.Value,
-            replacementLayout,
-            httpClient
-        );
-        _ = Task.Run(imageCache.SyncAsync);
     }
 
     public override bool Unload()
     {
-        EnhancePatch.FlushNovelLive2DScale();
-        Images?.Dispose();
-        Images = null;
+        TmpTextHelper.TextChanged = null;
+        NovelLive2DPatch.FlushNovelLive2DScale();
+        NovelLive2DPatch.Reset();
+        NovelStageVolumeController.Shutdown();
         Toast.Clear();
         MachineTranslator.Save();
         return base.Unload();

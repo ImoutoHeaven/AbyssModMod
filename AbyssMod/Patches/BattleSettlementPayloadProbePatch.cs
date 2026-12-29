@@ -18,7 +18,8 @@ namespace AbyssMod.Patches;
 [HarmonyPatch]
 public static class BattleSettlementPayloadProbePatch
 {
-    private static IEnumerable<MethodBase> TargetMethods() => PatchManager.SettlementTargets();
+    private static IEnumerable<MethodBase> TargetMethods() =>
+        StageResultsPatchTargets.GetCachedTargets();
 
     /// <summary>
     /// 单一共享后缀：按运行时结果类型分派，覆盖家族内的全部结算记录。

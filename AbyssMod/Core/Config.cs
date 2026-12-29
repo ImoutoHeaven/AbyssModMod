@@ -38,6 +38,8 @@ namespace AbyssMod
 
         #region General
         public static ConfigEntry<bool> DynamicMosaic;
+        public static ConfigEntry<bool> HideNovelGlasses;
+        public static ConfigEntry<bool> NovelStageVolume;
         public static ConfigEntry<bool> SoundCaution;
         public static ConfigEntry<bool> VoiceInterruption;
         public static ConfigEntry<bool> TitleMovie;
@@ -98,11 +100,11 @@ namespace AbyssMod
         /// <summary>
         /// 初始化配置系统。
         /// </summary>
-        public static void Initialize()
+        public static void Initialize(ConfigFile configFile)
         {
-            BindAllEntries();
+            BindAllEntries(configFile);
             EnforceUpstreamTranslationPolicy();
-            BindSettingChangedLog();
+            BindSettingChangedLog(configFile);
         }
 
         private static void EnforceUpstreamTranslationPolicy()
@@ -128,17 +130,17 @@ namespace AbyssMod
             }
         }
 
-        private static void BindAllEntries()
+        private static void BindAllEntries(ConfigFile configFile)
         {
 #if DEBUG
             #region Debug
-            Offline = Plugin.ConfigFile.Bind(
+            Offline = configFile.Bind(
                 "Debug.Offline",
                 "Enabled",
                 false,
                 "API localization for debug"
             );
-            OfflineAPI = Plugin.ConfigFile.Bind(
+            OfflineAPI = configFile.Bind(
                 "Debug.Offline",
                 "CDN",
                 "http://localhost:33333/abyss/",
@@ -148,31 +150,43 @@ namespace AbyssMod
 #endif
 
             #region General
-            DynamicMosaic = Plugin.ConfigFile.Bind(
+            DynamicMosaic = configFile.Bind(
                 "General",
                 "DynamicMosaic",
                 false,
                 "是否启用游戏内动态马赛克"
             );
-            SoundCaution = Plugin.ConfigFile.Bind(
+            HideNovelGlasses = configFile.Bind(
+                "General",
+                "HideNovelGlasses",
+                false,
+                "是否隐藏剧情立绘中的眼镜"
+            );
+            NovelStageVolume = configFile.Bind(
+                "General",
+                "NovelStageVolume",
+                true,
+                "是否启用剧情舞台后处理滤镜（F7 切换）"
+            );
+            SoundCaution = configFile.Bind(
                 "General",
                 "SoundCaution",
                 false,
                 "是否启用进入游戏时的音量提醒弹窗"
             );
-            VoiceInterruption = Plugin.ConfigFile.Bind(
+            VoiceInterruption = configFile.Bind(
                 "General",
                 "VoiceInterruption",
                 false,
                 "剧情中播放下一段无声文本时是否中断当前角色语音"
             );
-            TitleMovie = Plugin.ConfigFile.Bind(
+            TitleMovie = configFile.Bind(
                 "General",
                 "TitleMovie",
                 true,
                 "是否开启进入游戏时的标题动画"
             );
-            NovelLive2DScale = Plugin.ConfigFile.Bind(
+            NovelLive2DScale = configFile.Bind(
                 "General",
                 "NovelLive2DScale",
                 1.0f,
@@ -184,39 +198,39 @@ namespace AbyssMod
                     )
                 )
             );
-            BattleSessionProbe = Plugin.ConfigFile.Bind(
+            BattleSessionProbe = configFile.Bind(
                 "General",
                 "BattleSessionProbe",
                 false,
                 "战斗结算探针：记录结算 payload、掉落补全与收尾响应，不需开启 Auto-SL"
             );
-            BattleSessionAutoSL = Plugin.ConfigFile.Bind(
+            BattleSessionAutoSL = configFile.Bind(
                 "General",
                 "BattleSessionAutoSL",
                 false,
                 "F11 自动刷目标掉落：在 normal/Nether 战斗模型初始化前持续重投"
             );
-            BattleSessionAutoSLCooldown = Plugin.ConfigFile.Bind(
+            BattleSessionAutoSLCooldown = configFile.Bind(
                 "General",
                 "BattleSessionAutoSLCooldown",
                 4.0f,
                 "自动重投间隔（秒），必须大于或等于 0"
             );
-            BattleSessionAutoSLNormalStopMode = Plugin.ConfigFile.Bind(
+            BattleSessionAutoSLNormalStopMode = configFile.Bind(
                 "BattleSessionAutoSL.Targets",
                 "NormalStopMode",
                 BattleSessionAutoSLStopMode.IsRare,
                 "Normal/Disaster 截止条件。默认 IsRare，保持旧版行为。\n"
                     + AutoSLStopModeHelp
             );
-            BattleSessionAutoSLNormalMinimumRarity = Plugin.ConfigFile.Bind(
+            BattleSessionAutoSLNormalMinimumRarity = configFile.Bind(
                 "BattleSessionAutoSL.Targets",
                 "NormalMinimumRarity",
                 BattleSessionDropRarity.Gold,
                 "NormalStopMode 包含 Rarity 时使用的最低 rarity_level；IsRare 模式会忽略本项。\n"
                     + AutoSLRarityHelp
             );
-            BattleSessionAutoSLNormalContentTypes = Plugin.ConfigFile.Bind(
+            BattleSessionAutoSLNormalContentTypes = configFile.Bind(
                 "BattleSessionAutoSL.Targets",
                 "NormalContentTypes",
                 BattleSessionNormalContentTypeFilter.Any,
@@ -229,7 +243,7 @@ namespace AbyssMod
                     + "注意：枚举内部的 1/2/4 是组合掩码，不是游戏 content_type；建议在 cfg 中填写名称。\n"
                     + "非法值会 accept-error 并放行当前响应，避免无限重投。"
             );
-            BattleSessionAutoSLNormalExactTargets = Plugin.ConfigFile.Bind(
+            BattleSessionAutoSLNormalExactTargets = configFile.Bind(
                 "BattleSessionAutoSL.Targets",
                 "NormalExactTargets",
                 string.Empty,
@@ -242,7 +256,7 @@ namespace AbyssMod
                     + "这里填写的是武器/防具/饰品 MasterData ID，不是每次掉落的 sid，也不是已持有装备的 t_weapon_id/t_armor_id/t_accessory_id。\n"
                     + "任意非法项、族系锚点或实际装备无法从 MasterData 解析时会 fail-open：放行当前响应并记录错误，避免无限重投。"
             );
-            BattleSessionAutoSLNetherBattleStrategy = Plugin.ConfigFile.Bind(
+            BattleSessionAutoSLNetherBattleStrategy = configFile.Bind(
                 "BattleSessionAutoSL.Targets",
                 "NetherBattleStrategy",
                 NetherStrategyDefaults.Battle,
@@ -250,14 +264,14 @@ namespace AbyssMod
                     + "Targets: Off, NoEffect, Silver, Purple, Gold, Red, UniqueWeapon. Ranges are inclusive and the last matching clause wins. "
                     + "Off bypasses drops/equipment/preserve; invalid or unmatched values fail open."
             );
-            BattleSessionAutoSLNetherMiniBossStrategy = Plugin.ConfigFile.Bind(
+            BattleSessionAutoSLNetherMiniBossStrategy = configFile.Bind(
                 "BattleSessionAutoSL.Targets",
                 "NetherMiniBossStrategy",
                 NetherStrategyDefaults.MiniBoss,
                 "Same floor-aware grammar as NetherBattleStrategy. The current ConfigEntry.Value is read for every response, so cfg reload applies next response. "
                     + "EquipmentOnly and Preserve AND/OR are global filters used only for non-Off targets."
             );
-            BattleSessionAutoSLNetherBossStrategy = Plugin.ConfigFile.Bind(
+            BattleSessionAutoSLNetherBossStrategy = configFile.Bind(
                 "BattleSessionAutoSL.Targets",
                 "NetherBossStrategy",
                 NetherStrategyDefaults.Boss,
@@ -265,38 +279,38 @@ namespace AbyssMod
                     + "Targets are Off, NoEffect, Silver, Purple, Gold, Red, UniqueWeapon. Ranges are inclusive; the last matching clause wins. "
                     + "Off bypasses drop, equipment, and preserve evaluation. Invalid or unmatched strategies fail open; e.g. *=Gold;100,110=Red."
             );
-            BattleSessionAutoSLNether2BattleStrategy = Plugin.ConfigFile.Bind(
+            BattleSessionAutoSLNether2BattleStrategy = configFile.Bind(
                 "BattleSessionAutoSL.Targets",
                 "Nether2BattleStrategy",
                 Nether2StrategyDefaults.Battle,
                 "Nether2 (BattleQuestType=111) Battle/Event/Roulette/GreedAltar floor strategy. Same grammar as NetherBattleStrategy."
             );
-            BattleSessionAutoSLNether2MiniBossStrategy = Plugin.ConfigFile.Bind(
+            BattleSessionAutoSLNether2MiniBossStrategy = configFile.Bind(
                 "BattleSessionAutoSL.Targets",
                 "Nether2MiniBossStrategy",
                 Nether2StrategyDefaults.MiniBoss,
                 "Nether2 (BattleQuestType=111) MiniBoss floor strategy. Same grammar as NetherBattleStrategy."
             );
-            BattleSessionAutoSLNether2BossStrategy = Plugin.ConfigFile.Bind(
+            BattleSessionAutoSLNether2BossStrategy = configFile.Bind(
                 "BattleSessionAutoSL.Targets",
                 "Nether2BossStrategy",
                 Nether2StrategyDefaults.Boss,
                 "Nether2 (BattleQuestType=111) Boss floor strategy. Same grammar as NetherBattleStrategy."
             );
-            BattleSessionAutoSLNetherMinimumEquipmentRank = Plugin.ConfigFile.Bind(
+            BattleSessionAutoSLNetherMinimumEquipmentRank = configFile.Bind(
                 "BattleSessionAutoSL.Targets",
                 "NetherMinimumEquipmentRank",
                 0,
                 "Nether1 装备袋最低 Rank 过滤（0 表示停用，有效范围 0..7）；非 0 时要求 NetherEquipmentOnly=true。"
             );
-            BattleSessionAutoSLNether2MinimumEquipmentRank = Plugin.ConfigFile.Bind(
+            BattleSessionAutoSLNether2MinimumEquipmentRank = configFile.Bind(
                 "BattleSessionAutoSL.Targets",
                 "Nether2MinimumEquipmentRank",
                 0,
                 "Nether2 装备袋最低 Rank 过滤（0 表示停用，有效范围 0..7）；非 0 时要求 NetherEquipmentOnly=true。"
                     + "2104xx 动态袋在 Nether2 中于 <=6 时匹配，在 >=7 或 Nether1 中 fail-closed。"
             );
-            BattleSessionAutoSLNetherEquipmentOnly = Plugin.ConfigFile.Bind(
+            BattleSessionAutoSLNetherEquipmentOnly = configFile.Bind(
                 "BattleSessionAutoSL.Targets",
                 "NetherEquipmentOnly",
                 true,
@@ -309,7 +323,7 @@ namespace AbyssMod
                     + "NetherPreserveItemIds 是独立的 type=90/91 白名单分支，"
                     + "由 NetherPreserveMode 决定如何与装备目标组合。"
             );
-            BattleSessionAutoSLNetherWeaponTypes = Plugin.ConfigFile.Bind(
+            BattleSessionAutoSLNetherWeaponTypes = configFile.Bind(
                 "BattleSessionAutoSL.Targets",
                 "NetherWeaponTypes",
                 NetherWeaponTypeFilter.Any,
@@ -320,7 +334,7 @@ namespace AbyssMod
                     + "启用非 Any 时必须保持 NetherEquipmentOnly=true。\n"
                     + "无法解析袋子类型或配置非法时会 accept-error 并放行当前响应，避免无限重投。"
             );
-            BattleSessionAutoSLNetherPreserveMode = Plugin.ConfigFile.Bind(
+            BattleSessionAutoSLNetherPreserveMode = configFile.Bind(
                 "BattleSessionAutoSL.Targets",
                 "NetherPreserveMode",
                 NetherPreserveMode.AND,
@@ -330,7 +344,7 @@ namespace AbyssMod
                     + "当 NetherPreserveItemIds 留空时，保留分支禁用，本项不生效，"
                     + "仍只按装备匹配分支判断。"
             );
-            BattleSessionAutoSLNetherPreserveItemIds = Plugin.ConfigFile.Bind(
+            BattleSessionAutoSLNetherPreserveItemIds = configFile.Bind(
                 "BattleSessionAutoSL.Targets",
                 "NetherPreserveItemIds",
                 string.Empty,
@@ -351,7 +365,7 @@ namespace AbyssMod
                     + "示例（保留全部深部调查素材）：200003,200004,200005,200006\n"
                     + "无效 ID、非 type=90/91 ID 或主数据缺失会 accept-error 并放行，避免卡死。"
             );
-            TavernAutoSLFirstCardTarget = Plugin.ConfigFile.Bind(
+            TavernAutoSLFirstCardTarget = configFile.Bind(
                 "TavernAutoSL",
                 "FirstCardTarget",
                 "cook",
@@ -361,31 +375,31 @@ namespace AbyssMod
             #endregion
 
             #region Translation
-            Translation = Plugin.ConfigFile.Bind(
+            Translation = configFile.Bind(
                 "Translation",
                 "Enabled",
                 true,
                 "是否开启游戏内剧情翻译"
             );
-            TranslationCDN = Plugin.ConfigFile.Bind(
+            TranslationCDN = configFile.Bind(
                 "Translation",
                 "CDN",
                 UpstreamTranslationPolicy.Cdn,
                 "远程翻译仓库 CDN；留空则仅使用本地缓存与机翻"
             );
-            TranslationLanguage = Plugin.ConfigFile.Bind(
+            TranslationLanguage = configFile.Bind(
                 "Translation",
                 "Language",
                 UpstreamTranslationPolicy.Language,
                 "上游翻译语言（固定为 zh_Hans）"
             );
-            TranslationCryptoTag = Plugin.ConfigFile.Bind(
+            TranslationCryptoTag = configFile.Bind(
                 "Translation.Crypto",
                 "Tag",
                 "ENC:",
                 "翻译文本加密标签（可选）"
             );
-            TranslationCryptoKey = Plugin.ConfigFile.Bind(
+            TranslationCryptoKey = configFile.Bind(
                 "Translation.Crypto",
                 "Key",
                 "woshitonghuadawang",
@@ -394,7 +408,7 @@ namespace AbyssMod
             #endregion
 
             #region Font
-            FontBundlePath = Plugin.ConfigFile.Bind(
+            FontBundlePath = configFile.Bind(
                 "Translation.Font",
                 "AssetBundlePath",
                 $"{MyPluginInfo.PLUGIN_GUID}/fonts/ttcuyuanj",
@@ -403,19 +417,19 @@ namespace AbyssMod
             #endregion
 
             #region Collector
-            MTApiKey = Plugin.ConfigFile.Bind(
+            MTApiKey = configFile.Bind(
                 "MachineTranslation",
                 "ApiKey",
                 "",
                 "API 密钥（Engine=claude 时填入 Anthropic API Key；Engine=openai 且使用云端 OpenAI 时填入 OpenAI API Key）。Ollama 等本地服务留空即可"
             );
-            CollectText = Plugin.ConfigFile.Bind(
+            CollectText = configFile.Bind(
                 "Collector",
                 "CollectText",
                 true,
                 "是否收集游戏内出现的原文（道具说明等）到 dump 目录，用于建立翻译数据。默认开启，写盘开销极小，可持续为社区贡献覆盖"
             );
-            ClassifyText = Plugin.ConfigFile.Bind(
+            ClassifyText = configFile.Bind(
                 "Collector",
                 "ClassifyText",
                 true,
@@ -424,61 +438,61 @@ namespace AbyssMod
             #endregion
 
             #region MachineTranslation
-            MTEnabled = Plugin.ConfigFile.Bind(
+            MTEnabled = configFile.Bind(
                 "MachineTranslation",
                 "Enabled",
                 false,
                 "是否启用机翻预处理：平时收集字典未命中的日文，启动时后台批量调用本地翻译引擎翻译并缓存（非实时，需自行运行翻译服务，如 ollama）"
             );
-            MTNovelMode = Plugin.ConfigFile.Bind(
+            MTNovelMode = configFile.Bind(
                 "MachineTranslation",
                 "NovelMode",
                 NovelMachineTranslationMode.Script,
                 "剧情机翻模式：Script 在取得完整剧本时整幕翻译并严格校验结构，失败自动回退 Sentence；Sentence 始终逐句翻译"
             );
-            MTEngine = Plugin.ConfigFile.Bind(
+            MTEngine = configFile.Bind(
                 "MachineTranslation",
                 "Engine",
                 "openai",
                 "翻译引擎类型，可选：openai（OpenAI兼容，如 LM Studio）、ollama、sugoi、libre"
             );
-            MTEndpoint = Plugin.ConfigFile.Bind(
+            MTEndpoint = configFile.Bind(
                 "MachineTranslation",
                 "Endpoint",
                 "http://127.0.0.1:11434/v1/chat/completions",
                 "本地翻译服务的完整 API 地址。ollama(OpenAI兼容)默认 http://127.0.0.1:11434/v1/chat/completions；sugoi 通常 http://127.0.0.1:14366/；libre 通常 http://127.0.0.1:5000/translate"
             );
-            MTModel = Plugin.ConfigFile.Bind(
+            MTModel = configFile.Bind(
                 "MachineTranslation",
                 "Model",
                 "qwen2.5:3b",
                 "模型名称（openai/ollama 引擎使用），如 qwen2.5:3b（质量更好可换 qwen2.5:7b）。sugoi/libre 可留空"
             );
-            MTTimeout = Plugin.ConfigFile.Bind(
+            MTTimeout = configFile.Bind(
                 "MachineTranslation",
                 "TimeoutSeconds",
                 90,
                 "单次翻译请求超时秒数"
             );
-            MTRequestPerSecond = Plugin.ConfigFile.Bind(
+            MTRequestPerSecond = configFile.Bind(
                 "MachineTranslation",
                 "llmRequestPerSecond",
                 2,
                 "每秒最多向 LLM Endpoint 发起的请求数"
             );
-            MTRequestMaxInFlight = Plugin.ConfigFile.Bind(
+            MTRequestMaxInFlight = configFile.Bind(
                 "MachineTranslation",
                 "llmRequestMaxInFlight",
                 10,
                 "同时等待 LLM 响应的请求上限"
             );
-            MTTranslatePeriod = Plugin.ConfigFile.Bind(
+            MTTranslatePeriod = configFile.Bind(
                 "MachineTranslation",
                 "llmTranslatePeriod",
                 30,
                 "待翻译队列的周期清理和重试间隔（秒）"
             );
-            MTRetryCount = Plugin.ConfigFile.Bind(
+            MTRetryCount = configFile.Bind(
                 "MachineTranslation",
                 "llmRetryCount",
                 3,
@@ -490,12 +504,12 @@ namespace AbyssMod
         /// <summary>
         /// 绑定配置变更日志输出。
         /// </summary>
-        private static void BindSettingChangedLog()
+        private static void BindSettingChangedLog(ConfigFile configFile)
         {
-            Plugin.ConfigFile.SettingChanged += (_, e) =>
+            configFile.SettingChanged += (_, e) =>
             {
                 var c = e.ChangedSetting;
-                Plugin.Log.LogInfo(
+                Logger.Info(
                     $"[{c.Definition.Section}] {c.Definition.Key} => {c.BoxedValue}"
                 );
                 Toast.Info($"[{c.Definition.Section}]", $"{c.Definition.Key} => {c.BoxedValue}");
