@@ -2,6 +2,7 @@ using AbyssMod.Services;
 using Cysharp.Threading.Tasks;
 using HarmonyLib;
 using Project.Api;
+using Project.Tavern;
 using Il2CppVignetteList = Il2CppSystem.Collections.Generic.List<Project.Tavern.Top.VignetteData>;
 using TavernGameViewController = Project.Tavern.Top.GameViewController;
 
@@ -13,13 +14,18 @@ public static class TavernFirstCardAutoSLPatch
     [HarmonyPrefix]
     [HarmonyPatch(
         typeof(TavernGameViewController),
-        TavernFirstCardHookPlan.InterceptionMethod
+        TavernFirstCardHookPlan.InterceptionMethod,
+        typeof(Il2CppVignetteList),
+        typeof(TavernExecWorkResponseEntity),
+        typeof(long),
+        typeof(TavernEventCampaignResourceModel)
     )]
     private static bool CreateGameDataPrefix(
         TavernGameViewController __instance,
         Il2CppVignetteList vignetteIds,
         TavernExecWorkResponseEntity entity,
         long dailyId,
+        TavernEventCampaignResourceModel eventCampaignResourceModel,
         ref UniTask __result
     )
     {
@@ -50,7 +56,8 @@ public static class TavernFirstCardAutoSLPatch
             __instance,
             vignetteIds,
             entity,
-            dailyId
+            dailyId,
+            eventCampaignResourceModel
         );
         return false;
     }

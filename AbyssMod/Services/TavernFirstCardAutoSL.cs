@@ -25,7 +25,8 @@ public static class TavernFirstCardAutoSL
         TavernGameViewController controller,
         Il2CppVignetteList vignetteIds,
         TavernExecWorkResponseEntity initialResponse,
-        long dailyId
+        long dailyId,
+        TavernEventCampaignResourceModel eventCampaignResourceModel
     )
     {
         var operation = new CreateGameDataOperation(
@@ -33,6 +34,7 @@ public static class TavernFirstCardAutoSL
             vignetteIds,
             initialResponse,
             dailyId,
+            eventCampaignResourceModel,
             Engine.RebootCancellationToken
         );
         Operations.Add(operation);
@@ -87,13 +89,19 @@ public static class TavernFirstCardAutoSL
         TavernGameViewController controller,
         Il2CppVignetteList vignetteIds,
         TavernExecWorkResponseEntity response,
-        long dailyId
+        long dailyId,
+        TavernEventCampaignResourceModel eventCampaignResourceModel
     )
     {
         _nativeCreateGameDataInvocationDepth++;
         try
         {
-            return controller.CreateGameData(vignetteIds, response, dailyId);
+            return controller.CreateGameData(
+                vignetteIds,
+                response,
+                dailyId,
+                eventCampaignResourceModel
+            );
         }
         finally
         {
@@ -106,6 +114,7 @@ public static class TavernFirstCardAutoSL
         private readonly TavernGameViewController _controller;
         private readonly Il2CppVignetteList _vignetteIds;
         private readonly long _dailyCardId;
+        private readonly TavernEventCampaignResourceModel _eventCampaignResourceModel;
         private readonly bool _useTicket;
         private readonly CancellationToken _cancellationToken;
         private readonly UniTaskCompletionSource _completion = new();
@@ -124,6 +133,7 @@ public static class TavernFirstCardAutoSL
             Il2CppVignetteList vignetteIds,
             TavernExecWorkResponseEntity initialResponse,
             long dailyId,
+            TavernEventCampaignResourceModel eventCampaignResourceModel,
             CancellationToken cancellationToken
         )
         {
@@ -131,6 +141,7 @@ public static class TavernFirstCardAutoSL
             _vignetteIds = vignetteIds;
             _pendingResponse = initialResponse;
             _dailyCardId = dailyId;
+            _eventCampaignResourceModel = eventCampaignResourceModel;
             _useTicket = initialResponse.tavern_daily_card.use_ticket != 0;
             _cancellationToken = cancellationToken;
         }
@@ -342,7 +353,8 @@ public static class TavernFirstCardAutoSL
                     _controller,
                     _vignetteIds,
                     response,
-                    _dailyCardId
+                    _dailyCardId,
+                    _eventCampaignResourceModel
                 );
                 _createGameDataActive = true;
                 Logger.Info(
