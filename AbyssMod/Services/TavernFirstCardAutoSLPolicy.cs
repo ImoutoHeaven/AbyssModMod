@@ -60,8 +60,6 @@ public readonly record struct TavernCampaignMasterRow(
 );
 
 public readonly record struct TavernCardLevelMasterRow(
-    long Id,
-    int CardLevel,
     long MasterCardId,
     int CardSetId
 );
@@ -176,41 +174,39 @@ public sealed class TavernCardEffectCatalog
     }
 
     public string FormatUnresolvedSummary(int maxSamples = 5)
-    {
-        int limit = Math.Max(0, maxSamples);
-        if (MissingEffectByCardId.Count == 0 || limit == 0)
-            return "none";
-
-        var samples = new List<string>(Math.Min(limit, MissingEffectByCardId.Count));
-        foreach (var entry in MissingEffectByCardId)
-        {
-            if (samples.Count >= limit)
-                break;
-            samples.Add($"card={entry.Key}:effect={entry.Value}");
-        }
-
-        string suffix = MissingEffectByCardId.Count > samples.Count
-            ? $", ... (+{MissingEffectByCardId.Count - samples.Count} more)"
-            : string.Empty;
-        return string.Join(", ", samples) + suffix;
-    }
+        => FormatSamples(
+            MissingEffectByCardId,
+            maxSamples,
+            static (cardId, effectId) => $"card={cardId}:effect={effectId}"
+        );
 
     public string FormatIgnoredEffectsSummary(int maxSamples = 5)
+        => FormatSamples(
+            IgnoredEffectIdsByCardId,
+            maxSamples,
+            static (cardId, effectIds) => $"card={cardId}:ignored={string.Join("/", effectIds)}"
+        );
+
+    private static string FormatSamples<TValue>(
+        IReadOnlyDictionary<long, TValue> entries,
+        int maxSamples,
+        Func<long, TValue, string> formatEntry
+    )
     {
         int limit = Math.Max(0, maxSamples);
-        if (IgnoredEffectIdsByCardId.Count == 0 || limit == 0)
+        if (entries.Count == 0 || limit == 0)
             return "none";
 
-        var samples = new List<string>(Math.Min(limit, IgnoredEffectIdsByCardId.Count));
-        foreach (var entry in IgnoredEffectIdsByCardId)
+        var samples = new List<string>(Math.Min(limit, entries.Count));
+        foreach (var entry in entries)
         {
             if (samples.Count >= limit)
                 break;
-            samples.Add($"card={entry.Key}:ignored={string.Join("/", entry.Value)}");
+            samples.Add(formatEntry(entry.Key, entry.Value));
         }
 
-        string suffix = IgnoredEffectIdsByCardId.Count > samples.Count
-            ? $", ... (+{IgnoredEffectIdsByCardId.Count - samples.Count} more)"
+        string suffix = entries.Count > samples.Count
+            ? $", ... (+{entries.Count - samples.Count} more)"
             : string.Empty;
         return string.Join(", ", samples) + suffix;
     }
@@ -220,14 +216,17 @@ public sealed class TavernCardPoolCatalog
 {
     private readonly IReadOnlyDictionary<long, int> _cardSetIdByCampaignId;
     private readonly IReadOnlyDictionary<int, IReadOnlyList<long>> _cardIdsByCardSetId;
+    private readonly IReadOnlyDictionary<int, HashSet<long>> _cardIdSetsByCardSetId;
 
     private TavernCardPoolCatalog(
         IReadOnlyDictionary<long, int> cardSetIdByCampaignId,
-        IReadOnlyDictionary<int, IReadOnlyList<long>> cardIdsByCardSetId
+        IReadOnlyDictionary<int, IReadOnlyList<long>> cardIdsByCardSetId,
+        IReadOnlyDictionary<int, HashSet<long>> cardIdSetsByCardSetId
     )
     {
         _cardSetIdByCampaignId = cardSetIdByCampaignId;
         _cardIdsByCardSetId = cardIdsByCardSetId;
+        _cardIdSetsByCardSetId = cardIdSetsByCardSetId;
     }
 
     public static TavernCardPoolCatalog? Build(
@@ -272,17 +271,70 @@ public sealed class TavernCardPoolCatalog
             readonlyCardIdsBySet[entry.Key] = entry.Value;
 
         error = string.Empty;
-        return new TavernCardPoolCatalog(cardSetByCampaign, readonlyCardIdsBySet);
+        return new TavernCardPoolCatalog(cardSetByCampaign, readonlyCardIdsBySet, seenBySet);
     }
 
     public bool TryResolveCardSetId(long campaignId, out int cardSetId)
+        => TryResolveCardSetId(campaignId, Array.Empty<long>(), out cardSetId);
+
+    public bool TryResolveCardSetId(
+        long campaignId,
+        IReadOnlyList<long> candidateMasterCardIds,
+        out int cardSetId
+    )
     {
         if (campaignId <= 0)
         {
+            if (candidateMasterCardIds != null && candidateMasterCardIds.Count > 0)
+            {
+                if (
+                    _cardIdSetsByCardSetId.TryGetValue(0, out HashSet<long>? normalSet)
+                    && ContainsAll(normalSet, candidateMasterCardIds)
+                )
+                {
+                    cardSetId = 0;
+                    return true;
+                }
+
+                int? uniqueMatchedSetId = null;
+                int matchCount = 0;
+                foreach (var entry in _cardIdSetsByCardSetId)
+                {
+                    if (entry.Key == 0)
+                        continue;
+                    if (ContainsAll(entry.Value, candidateMasterCardIds))
+                    {
+                        uniqueMatchedSetId = entry.Key;
+                        matchCount++;
+                        if (matchCount > 1)
+                            break;
+                    }
+                }
+
+                if (matchCount == 1 && uniqueMatchedSetId.HasValue)
+                {
+                    cardSetId = uniqueMatchedSetId.Value;
+                    return true;
+                }
+            }
+
             cardSetId = 0;
             return true;
         }
         return _cardSetIdByCampaignId.TryGetValue(campaignId, out cardSetId);
+    }
+
+    private static bool ContainsAll(
+        HashSet<long> set,
+        IReadOnlyList<long> candidateMasterCardIds
+    )
+    {
+        for (int i = 0; i < candidateMasterCardIds.Count; i++)
+        {
+            if (!set.Contains(candidateMasterCardIds[i]))
+                return false;
+        }
+        return true;
     }
 
     public IReadOnlyList<IReadOnlyList<TavernCardEffect>> GetPoolCardEffects(
@@ -395,7 +447,13 @@ public static class TavernFirstCardAutoSLPolicy
             IReadOnlyList<TavernCardEffect> effects = poolCardEffects[i];
             if (
                 !hasAllFivePercent
-                && MatchesTargetCard(effects, target, TargetTypeAll, FivePercentEffectParam)
+                && MatchesTargetCard(
+                    effects,
+                    target,
+                    TargetTypeAll,
+                    FivePercentEffectParam,
+                    requiredCategoryTargetType: null
+                )
             )
             {
                 hasAllFivePercent = true;
@@ -403,7 +461,13 @@ public static class TavernFirstCardAutoSLPolicy
             }
             if (
                 !hasFloorTwentyPercent
-                && MatchesTargetCard(effects, target, TargetTypeFloor, TwentyPercentEffectParam)
+                && MatchesTargetCard(
+                    effects,
+                    target,
+                    TargetTypeFloor,
+                    TwentyPercentEffectParam,
+                    requiredCategoryTargetType: TargetTypeFloor
+                )
             )
             {
                 hasFloorTwentyPercent = true;
@@ -444,14 +508,19 @@ public static class TavernFirstCardAutoSLPolicy
             return new TavernFirstCardEvaluation([], shouldRetry: false, matchMode);
         }
 
-        (int requiredTargetType, int requiredEffectParam) = matchMode switch
+        (int requiredTargetType, int requiredEffectParam, int? requiredCategoryTargetType) = matchMode switch
         {
-            TavernFirstCardMatchMode.AllFivePercent => (TargetTypeAll, FivePercentEffectParam),
+            TavernFirstCardMatchMode.AllFivePercent => (
+                TargetTypeAll,
+                FivePercentEffectParam,
+                (int?)null
+            ),
             TavernFirstCardMatchMode.CampaignFloorTwentyPercent => (
                 TargetTypeFloor,
-                TwentyPercentEffectParam
+                TwentyPercentEffectParam,
+                (int?)TargetTypeFloor
             ),
-            _ => (0, 0),
+            _ => (0, 0, (int?)null),
         };
         if (requiredTargetType == 0)
             return new TavernFirstCardEvaluation([], shouldRetry: false, matchMode);
@@ -459,7 +528,15 @@ public static class TavernFirstCardAutoSLPolicy
         var matches = new List<TavernCardCandidate>();
         foreach (TavernCardCandidate candidate in candidates)
         {
-            if (MatchesTargetCard(candidate.Effects, target, requiredTargetType, requiredEffectParam))
+            if (
+                MatchesTargetCard(
+                    candidate.Effects,
+                    target,
+                    requiredTargetType,
+                    requiredEffectParam,
+                    requiredCategoryTargetType
+                )
+            )
                 matches.Add(candidate);
         }
 
@@ -470,22 +547,29 @@ public static class TavernFirstCardAutoSLPolicy
         IReadOnlyList<TavernCardEffect> effects,
         TavernFirstCardTarget target,
         int requiredTargetType,
-        int requiredEffectParam
+        int requiredEffectParam,
+        int? requiredCategoryTargetType
     )
     {
-        int? category = null;
+        TavernCardEffect? categoryEffect = null;
         TavernCardEffect? valueRate = null;
         foreach (TavernCardEffect effect in effects)
         {
-            if (!category.HasValue && effect.EffectType == EffectTypeAddCategory)
-                category = effect.EffectParam;
+            if (!categoryEffect.HasValue && effect.EffectType == EffectTypeAddCategory)
+                categoryEffect = effect;
             if (!valueRate.HasValue && effect.EffectType == EffectTypeValueRate)
                 valueRate = effect;
         }
 
+        bool matchesCategory = categoryEffect.HasValue
+            && categoryEffect.Value.EffectParam == (int)target
+            && (
+                !requiredCategoryTargetType.HasValue
+                || categoryEffect.Value.TargetType == requiredCategoryTargetType.Value
+            );
         bool matchesRate = valueRate.HasValue
             && valueRate.Value.TargetType == requiredTargetType
             && valueRate.Value.EffectParam == requiredEffectParam;
-        return category == (int)target && matchesRate;
+        return matchesCategory && matchesRate;
     }
 }

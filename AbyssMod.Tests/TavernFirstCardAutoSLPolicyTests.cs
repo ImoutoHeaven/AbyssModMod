@@ -297,10 +297,10 @@ public class TavernFirstCardAutoSLPolicyTests
         ];
         TavernCardLevelMasterRow[] cardLevels =
         [
-            new(Id: 1, CardLevel: 3, MasterCardId: 31027, CardSetId: 100),
-            new(Id: 2, CardLevel: 3, MasterCardId: 31028, CardSetId: 100),
-            new(Id: 3, CardLevel: 2, MasterCardId: 21001, CardSetId: 100),
-            new(Id: 4, CardLevel: 2, MasterCardId: 21002, CardSetId: 100),
+            new(MasterCardId: 31027, CardSetId: 100),
+            new(MasterCardId: 31028, CardSetId: 100),
+            new(MasterCardId: 21001, CardSetId: 100),
+            new(MasterCardId: 21002, CardSetId: 100),
         ];
 
         TavernCardEffectCatalog? effectCatalog = TavernCardEffectCatalog.Build(cards, effectsById, out string effectError);
@@ -351,6 +351,92 @@ public class TavernFirstCardAutoSLPolicyTests
         );
         Assert.False(acceptEval.ShouldRetry);
         Assert.Equal(31027, Assert.Single(acceptEval.Matches).MasterCardId);
+    }
+
+    [Fact]
+    public void Campaign_floor_twenty_percent_requires_target_type_102_on_add_category()
+    {
+        var wrongCategoryTargetTypeCard = new TavernCardCandidate(
+            serverCardId: 10,
+            masterCardId: 31099,
+            effects:
+            [
+                // AddCategory has TargetType != 102, so it must NOT match CampaignFloorTwentyPercent.
+                new TavernCardEffect(targetType: 0, effectType: 20, effectParam: (int)TavernFirstCardTarget.Cook),
+                new TavernCardEffect(targetType: 102, effectType: 10, effectParam: 200),
+            ]
+        );
+        var validFloorCard = new TavernCardCandidate(
+            serverCardId: 11,
+            masterCardId: 31027,
+            effects:
+            [
+                new TavernCardEffect(targetType: 102, effectType: 20, effectParam: (int)TavernFirstCardTarget.Cook),
+                new TavernCardEffect(targetType: 102, effectType: 10, effectParam: 200),
+            ]
+        );
+
+        TavernFirstCardEvaluation evaluation = TavernFirstCardAutoSLPolicy.Evaluate(
+            [wrongCategoryTargetTypeCard],
+            TavernFirstCardTarget.Cook,
+            TavernFirstCardMatchMode.CampaignFloorTwentyPercent
+        );
+        Assert.True(evaluation.ShouldRetry);
+        Assert.Empty(evaluation.Matches);
+
+        TavernFirstCardEvaluation mixedEvaluation = TavernFirstCardAutoSLPolicy.Evaluate(
+            [wrongCategoryTargetTypeCard, validFloorCard],
+            TavernFirstCardTarget.Cook,
+            TavernFirstCardMatchMode.CampaignFloorTwentyPercent
+        );
+        Assert.False(mixedEvaluation.ShouldRetry);
+        Assert.Equal(31027, Assert.Single(mixedEvaluation.Matches).MasterCardId);
+    }
+
+    [Fact]
+    public void Pool_resolution_infers_unique_campaign_card_set_when_campaign_id_is_zero()
+    {
+        var effectsById = new Dictionary<long, TavernCardEffect>
+        {
+            [1] = new(targetType: 102, effectType: 20, effectParam: (int)TavernFirstCardTarget.Cook),
+            [2] = new(targetType: 102, effectType: 10, effectParam: 200),
+            [3] = new(targetType: 0, effectType: 20, effectParam: (int)TavernFirstCardTarget.Cook),
+            [4] = new(targetType: 1, effectType: 10, effectParam: 50),
+        };
+        TavernCardMasterRow[] cards =
+        [
+            new(Id: 7001, EffectId1: 3, EffectId2: 4, EffectId3: 0),
+            new(Id: 31038, EffectId1: 1, EffectId2: 2, EffectId3: 100),
+            new(Id: 31039, EffectId1: 1, EffectId2: 2, EffectId3: 100),
+        ];
+        TavernCampaignMasterRow[] campaigns =
+        [
+            new(Id: 100, CardSetId: 100),
+        ];
+        TavernCardLevelMasterRow[] cardLevels =
+        [
+            new(MasterCardId: 7001, CardSetId: 0),
+            new(MasterCardId: 31038, CardSetId: 100),
+            new(MasterCardId: 31039, CardSetId: 100),
+        ];
+
+        TavernCardEffectCatalog? effectCatalog = TavernCardEffectCatalog.Build(cards, effectsById, out string effectError);
+        Assert.NotNull(effectCatalog);
+        Assert.Empty(effectError);
+        TavernCardPoolCatalog? poolCatalog = TavernCardPoolCatalog.Build(campaigns, cardLevels, out string poolError);
+        Assert.NotNull(poolCatalog);
+        Assert.Empty(poolError);
+
+        Assert.True(poolCatalog.TryResolveCardSetId(campaignId: 0, [31039, 31038], out int inferredSetId));
+        Assert.Equal(100, inferredSetId);
+
+        var poolEffects = poolCatalog.GetPoolCardEffects(inferredSetId, effectCatalog);
+        TavernFirstCardMatchMode mode = TavernFirstCardAutoSLPolicy.ResolveMatchMode(
+            poolEffects,
+            TavernFirstCardTarget.Cook
+        );
+        Assert.Equal(TavernFirstCardMatchMode.CampaignFloorTwentyPercent, mode);
+        Assert.Equal("campaign-floor-20%", TavernFirstCardAutoSLPolicy.FormatMatchMode(mode));
     }
 
     [Fact]

@@ -296,12 +296,16 @@ public static class TavernFirstCardAutoSL
             long campaignId = _eventCampaignResourceModel != null
                 ? _eventCampaignResourceModel.CampaignId
                 : 0;
+            var candidateMasterCardIds = new long[report.Candidates.Count];
+            for (int i = 0; i < report.Candidates.Count; i++)
+                candidateMasterCardIds[i] = report.Candidates[i].MasterCardId;
             if (!TavernFirstCardProbe.TryResolveMatchMode(
                     campaignId,
                     target,
                     out TavernFirstCardMatchMode matchMode,
                     out int cardSetId,
-                    out string poolError
+                    out string poolError,
+                    candidateMasterCardIds
                 ))
             {
                 Logger.Warn(

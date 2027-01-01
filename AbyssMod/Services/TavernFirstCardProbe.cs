@@ -114,7 +114,8 @@ internal static class TavernFirstCardProbe
         TavernFirstCardTarget target,
         out TavernFirstCardMatchMode matchMode,
         out int cardSetId,
-        out string error
+        out string error,
+        IReadOnlyList<long> candidateMasterCardIds = null
     )
     {
         if (!TryGetMasterCatalog(out TavernCardEffectCatalog catalog, out error))
@@ -129,7 +130,7 @@ internal static class TavernFirstCardProbe
             cardSetId = 0;
             return false;
         }
-        if (!poolCatalog.TryResolveCardSetId(campaignId, out cardSetId))
+        if (!poolCatalog.TryResolveCardSetId(campaignId, candidateMasterCardIds, out cardSetId))
         {
             matchMode = TavernFirstCardMatchMode.UnmatchablePool;
             error = $"missing-m-tavern-campaign:{campaignId}";
@@ -277,8 +278,6 @@ internal static class TavernFirstCardProbe
                 if (row == null)
                     continue;
                 cardLevelRows.Add(new TavernCardLevelMasterRow(
-                    row.id,
-                    row.card_level,
                     row.m_tavern_card_id,
                     row.card_set_id
                 ));
