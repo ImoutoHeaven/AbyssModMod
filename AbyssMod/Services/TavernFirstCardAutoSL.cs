@@ -293,9 +293,39 @@ public static class TavernFirstCardAutoSL
                 return StartNativeCreateGameData(response, "later-turn-bypass");
             }
 
+            long campaignId = _eventCampaignResourceModel != null
+                ? _eventCampaignResourceModel.CampaignId
+                : 0;
+            if (!TavernFirstCardProbe.TryResolveMatchMode(
+                    campaignId,
+                    target,
+                    out TavernFirstCardMatchMode matchMode,
+                    out int cardSetId,
+                    out string poolError
+                ))
+            {
+                Logger.Warn(
+                    $"[F11][TavernAutoSL] pool resolution failed; accepting response, "
+                        + $"campaignId={campaignId}, error={poolError}"
+                );
+                return StartNativeCreateGameData(response, "pool-fail-open");
+            }
+
+            string modeLabel = TavernFirstCardAutoSLPolicy.FormatMatchMode(matchMode);
+            if (matchMode == TavernFirstCardMatchMode.UnmatchablePool)
+            {
+                Logger.Warn(
+                    $"[F11][TavernAutoSL] unmatchable card pool; accepting response, "
+                        + $"campaignId={campaignId}, cardSetId={cardSetId}, "
+                        + $"target={target.ToString().ToLowerInvariant()}, matchMode={modeLabel}"
+                );
+                return StartNativeCreateGameData(response, "unmatchable-pool-fail-open");
+            }
+
             TavernFirstCardEvaluation evaluation = TavernFirstCardAutoSLPolicy.Evaluate(
                 report.Candidates,
-                target
+                target,
+                matchMode
             );
             TavernFirstCardRetryAction action = _flow.ObserveResponse(
                 evaluation.ShouldRetry,
@@ -311,6 +341,7 @@ public static class TavernFirstCardAutoSL
             Logger.Info(
                 $"[F11][TavernAutoSL] attempt={_flow.RetryCount + (action == TavernFirstCardRetryAction.ScheduleRetry ? 0 : 1)}, "
                     + $"retry={_flow.RetryCount}, dailyCardId={_dailyCardId}, "
+                    + $"campaignId={campaignId}, cardSetId={cardSetId}, matchMode={modeLabel}, "
                     + $"target={target.ToString().ToLowerInvariant()}, workedCount={report.WorkedCount}, "
                     + $"selectedCount={report.SelectedCount}, candidates={report.Candidates.Count}, "
                     + $"matches={evaluation.Matches.Count}, decision={decision}"

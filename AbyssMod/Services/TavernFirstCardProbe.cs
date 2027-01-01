@@ -51,6 +51,7 @@ internal sealed class TavernFirstCardProbeReport
 internal static class TavernFirstCardProbe
 {
     private static TavernCardEffectCatalog _catalog;
+    private static TavernCardPoolCatalog _poolCatalog;
 
     public static TavernFirstCardProbeReport Parse(TavernExecWorkResponseEntity response)
     {
@@ -106,6 +107,40 @@ internal static class TavernFirstCardProbe
             response.tavern_daily_card.worked_count,
             response.tavern_daily_card.selected_count
         );
+    }
+
+    public static bool TryResolveMatchMode(
+        long campaignId,
+        TavernFirstCardTarget target,
+        out TavernFirstCardMatchMode matchMode,
+        out int cardSetId,
+        out string error
+    )
+    {
+        if (!TryGetMasterCatalog(out TavernCardEffectCatalog catalog, out error))
+        {
+            matchMode = TavernFirstCardMatchMode.UnmatchablePool;
+            cardSetId = 0;
+            return false;
+        }
+        if (!TryGetPoolCatalog(out TavernCardPoolCatalog poolCatalog, out error))
+        {
+            matchMode = TavernFirstCardMatchMode.UnmatchablePool;
+            cardSetId = 0;
+            return false;
+        }
+        if (!poolCatalog.TryResolveCardSetId(campaignId, out cardSetId))
+        {
+            matchMode = TavernFirstCardMatchMode.UnmatchablePool;
+            error = $"missing-m-tavern-campaign:{campaignId}";
+            return false;
+        }
+
+        IReadOnlyList<IReadOnlyList<TavernCardEffect>> poolEffects =
+            poolCatalog.GetPoolCardEffects(cardSetId, catalog);
+        matchMode = TavernFirstCardAutoSLPolicy.ResolveMatchMode(poolEffects, target);
+        error = string.Empty;
+        return true;
     }
 
     private static bool TryGetMasterCatalog(
@@ -174,8 +209,17 @@ internal static class TavernFirstCardProbe
             Logger.Info(
                 $"[F11][TavernAutoSL] master catalog loaded, cards={cards.Length}, "
                     + $"effects={effects.Length}, validCards={catalog.EffectsByCardId.Count}, "
+                    + $"ignoredEffectCards={catalog.IgnoredEffectIdsByCardId.Count}, "
                     + $"unresolvedCards={catalog.MissingEffectByCardId.Count}"
             );
+            if (catalog.IgnoredEffectIdsByCardId.Count > 0)
+            {
+                Logger.Warn(
+                    $"[F11][TavernAutoSL] ignored unresolved optional effect ID(s) on "
+                        + $"{catalog.IgnoredEffectIdsByCardId.Count} master card(s): "
+                        + $"{catalog.FormatIgnoredEffectsSummary()}"
+                );
+            }
             if (catalog.MissingEffectByCardId.Count > 0)
             {
                 Logger.Warn(
@@ -192,6 +236,87 @@ internal static class TavernFirstCardProbe
             error = $"tavern-master-load-error:{ex.GetType().Name}:{ex.Message}";
             return false;
         }
+    }
+
+    private static bool TryGetPoolCatalog(
+        out TavernCardPoolCatalog poolCatalog,
+        out string error
+    )
+    {
+        if (_poolCatalog != null)
+        {
+            poolCatalog = _poolCatalog;
+            error = string.Empty;
+            return true;
+        }
+
+        try
+        {
+            MasterDataStore store = Engine.Get<MasterDataStore>();
+            MTavernCampaigns[] campaigns = store?.GetCache<MTavernCampaigns>();
+            MTavernCardLevels[] cardLevels = store?.GetCache<MTavernCardLevels>();
+            if (cardLevels == null || cardLevels.Length == 0)
+                return MissingPool(out poolCatalog, out error, "missing-m-tavern-card-levels-cache");
+
+            var campaignRows = new List<TavernCampaignMasterRow>(campaigns?.Length ?? 0);
+            if (campaigns != null)
+            {
+                for (int i = 0; i < campaigns.Length; i++)
+                {
+                    MTavernCampaigns row = campaigns[i];
+                    if (row == null)
+                        continue;
+                    campaignRows.Add(new TavernCampaignMasterRow(row.id, row.card_set_id));
+                }
+            }
+
+            var cardLevelRows = new List<TavernCardLevelMasterRow>(cardLevels.Length);
+            for (int i = 0; i < cardLevels.Length; i++)
+            {
+                MTavernCardLevels row = cardLevels[i];
+                if (row == null)
+                    continue;
+                cardLevelRows.Add(new TavernCardLevelMasterRow(
+                    row.id,
+                    row.card_level,
+                    row.m_tavern_card_id,
+                    row.card_set_id
+                ));
+            }
+
+            TavernCardPoolCatalog built = TavernCardPoolCatalog.Build(
+                campaignRows,
+                cardLevelRows,
+                out error
+            );
+            if (built == null)
+            {
+                poolCatalog = null;
+                return false;
+            }
+
+            _poolCatalog = built;
+            poolCatalog = _poolCatalog;
+            error = string.Empty;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            poolCatalog = null;
+            error = $"tavern-pool-load-error:{ex.GetType().Name}:{ex.Message}";
+            return false;
+        }
+    }
+
+    private static bool MissingPool(
+        out TavernCardPoolCatalog poolCatalog,
+        out string error,
+        string detail
+    )
+    {
+        poolCatalog = null;
+        error = detail;
+        return false;
     }
 
     private static bool Missing(

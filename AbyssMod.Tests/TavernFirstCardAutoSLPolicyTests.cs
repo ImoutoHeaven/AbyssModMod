@@ -149,15 +149,16 @@ public class TavernFirstCardAutoSLPolicyTests
     }
 
     [Fact]
-    public void Catalog_returns_exact_missing_effect_error_when_dealt_card_references_missing_effect()
+    public void Catalog_keeps_resolved_effects_when_optional_effect_id_is_missing()
     {
         var effectsById = new Dictionary<long, TavernCardEffect>
         {
             [1] = new(targetType: 0, effectType: 20, effectParam: 1),
+            [2] = new(targetType: 102, effectType: 10, effectParam: 200),
         };
         TavernCardMasterRow[] cards =
         [
-            new(Id: 21000, EffectId1: 1, EffectId2: 100, EffectId3: 0),
+            new(Id: 31039, EffectId1: 1, EffectId2: 2, EffectId3: 100),
         ];
 
         TavernCardEffectCatalog? catalog = TavernCardEffectCatalog.Build(
@@ -168,9 +169,214 @@ public class TavernFirstCardAutoSLPolicyTests
 
         Assert.NotNull(catalog);
         Assert.Empty(buildError);
-        Assert.False(catalog.TryResolveCardEffects(21000, out var effects, out string cardError));
-        Assert.Empty(effects);
-        Assert.Equal("missing-m-tavern-card-effect:100:card=21000", cardError);
+        Assert.True(catalog.TryResolveCardEffects(31039, out var effects, out string cardError));
+        Assert.Empty(cardError);
+        Assert.Equal(2, effects.Count);
+        Assert.Equal(20, effects[0].EffectType);
+        Assert.Equal(10, effects[1].EffectType);
+        Assert.Equal(200, effects[1].EffectParam);
+        var ignoredEntry = Assert.Single(catalog.IgnoredEffectIdsByCardId);
+        Assert.Equal(31039, ignoredEntry.Key);
+        Assert.Equal([100], ignoredEntry.Value);
+        Assert.Contains("card=31039:ignored=100", catalog.FormatIgnoredEffectsSummary());
+        Assert.Empty(catalog.MissingEffectByCardId);
+    }
+
+    [Fact]
+    public void Catalog_fails_open_when_card_has_zero_resolved_effects()
+    {
+        var effectsById = new Dictionary<long, TavernCardEffect>
+        {
+            [1] = new(targetType: 0, effectType: 20, effectParam: 1),
+        };
+        TavernCardMasterRow[] cards =
+        [
+            new(Id: 21000, EffectId1: 100, EffectId2: 0, EffectId3: 0),
+            new(Id: 21001, EffectId1: 0, EffectId2: 0, EffectId3: 0),
+        ];
+
+        TavernCardEffectCatalog? catalog = TavernCardEffectCatalog.Build(
+            cards,
+            effectsById,
+            out string buildError
+        );
+
+        Assert.NotNull(catalog);
+        Assert.Empty(buildError);
+        Assert.False(catalog.TryResolveCardEffects(21000, out var missingEffects, out string missingError));
+        Assert.Empty(missingEffects);
+        Assert.Equal("missing-m-tavern-card-effect:100:card=21000", missingError);
+
+        Assert.False(catalog.TryResolveCardEffects(21001, out var emptyEffects, out string emptyError));
+        Assert.Empty(emptyEffects);
+        Assert.Equal("missing-m-tavern-card:21001", emptyError);
+    }
+
+    [Fact]
+    public void Normal_pool_matches_only_all_five_percent_and_retries_floor_or_single_room_cards()
+    {
+        var allFivePercentCook = new TavernCardEffect[]
+        {
+            new(targetType: 0, effectType: 20, effectParam: (int)TavernFirstCardTarget.Cook),
+            new(targetType: 1, effectType: 10, effectParam: 50),
+        };
+        var floorTenPercentCook = new TavernCardEffect[]
+        {
+            new(targetType: 102, effectType: 20, effectParam: (int)TavernFirstCardTarget.Cook),
+            new(targetType: 102, effectType: 10, effectParam: 100),
+        };
+        var floorFivePercentCook = new TavernCardEffect[]
+        {
+            new(targetType: 102, effectType: 20, effectParam: (int)TavernFirstCardTarget.Cook),
+            new(targetType: 102, effectType: 10, effectParam: 50),
+        };
+        var singleRoomTwentyPercentCook = new TavernCardEffect[]
+        {
+            new(targetType: 101, effectType: 20, effectParam: (int)TavernFirstCardTarget.Cook),
+            new(targetType: 101, effectType: 10, effectParam: 200),
+        };
+        var floorTwentyPercentCook = new TavernCardEffect[]
+        {
+            new(targetType: 102, effectType: 20, effectParam: (int)TavernFirstCardTarget.Cook),
+            new(targetType: 102, effectType: 10, effectParam: 200),
+        };
+
+        TavernFirstCardMatchMode mode = TavernFirstCardAutoSLPolicy.ResolveMatchMode(
+            [allFivePercentCook, floorTenPercentCook, floorTwentyPercentCook],
+            TavernFirstCardTarget.Cook
+        );
+        Assert.Equal(TavernFirstCardMatchMode.AllFivePercent, mode);
+        Assert.Equal("all-5%", TavernFirstCardAutoSLPolicy.FormatMatchMode(mode));
+
+        TavernFirstCardEvaluation nonMatchEval = TavernFirstCardAutoSLPolicy.Evaluate(
+            [
+                new TavernCardCandidate(1, 1001, floorTenPercentCook),
+                new TavernCardCandidate(2, 1002, floorFivePercentCook),
+                new TavernCardCandidate(3, 1003, singleRoomTwentyPercentCook),
+            ],
+            TavernFirstCardTarget.Cook,
+            mode
+        );
+        Assert.True(nonMatchEval.ShouldRetry);
+        Assert.Empty(nonMatchEval.Matches);
+
+        TavernFirstCardEvaluation matchEval = TavernFirstCardAutoSLPolicy.Evaluate(
+            [
+                new TavernCardCandidate(1, 1001, floorTenPercentCook),
+                new TavernCardCandidate(2, 1002, allFivePercentCook),
+            ],
+            TavernFirstCardTarget.Cook,
+            mode
+        );
+        Assert.False(matchEval.ShouldRetry);
+        Assert.Equal(1002, Assert.Single(matchEval.Matches).MasterCardId);
+    }
+
+    [Fact]
+    public void Campaign_pool_without_all_five_percent_matches_floor_twenty_percent_for_target()
+    {
+        var effectsById = new Dictionary<long, TavernCardEffect>
+        {
+            [1] = new(targetType: 102, effectType: 20, effectParam: (int)TavernFirstCardTarget.Cook),
+            [2] = new(targetType: 102, effectType: 20, effectParam: (int)TavernFirstCardTarget.Waitress),
+            [3] = new(targetType: 101, effectType: 20, effectParam: (int)TavernFirstCardTarget.Cook),
+            [10] = new(targetType: 102, effectType: 10, effectParam: 200),
+            [11] = new(targetType: 101, effectType: 10, effectParam: 200),
+            [12] = new(targetType: 102, effectType: 10, effectParam: 100),
+        };
+        TavernCardMasterRow[] cards =
+        [
+            new(Id: 31027, EffectId1: 1, EffectId2: 10, EffectId3: 100), // Lv3 Floor +20% Cook (dangling e3=100)
+            new(Id: 31028, EffectId1: 2, EffectId2: 10, EffectId3: 100), // Lv3 Floor +20% Waitress
+            new(Id: 21001, EffectId1: 3, EffectId2: 11, EffectId3: 100), // Lv2 Single-room +20% Cook
+            new(Id: 21002, EffectId1: 1, EffectId2: 12, EffectId3: 100), // Lv2 Floor +10% Cook
+        ];
+        TavernCampaignMasterRow[] campaigns =
+        [
+            new(Id: 100, CardSetId: 100),
+        ];
+        TavernCardLevelMasterRow[] cardLevels =
+        [
+            new(Id: 1, CardLevel: 3, MasterCardId: 31027, CardSetId: 100),
+            new(Id: 2, CardLevel: 3, MasterCardId: 31028, CardSetId: 100),
+            new(Id: 3, CardLevel: 2, MasterCardId: 21001, CardSetId: 100),
+            new(Id: 4, CardLevel: 2, MasterCardId: 21002, CardSetId: 100),
+        ];
+
+        TavernCardEffectCatalog? effectCatalog = TavernCardEffectCatalog.Build(cards, effectsById, out string effectError);
+        Assert.NotNull(effectCatalog);
+        Assert.Empty(effectError);
+        TavernCardPoolCatalog? poolCatalog = TavernCardPoolCatalog.Build(campaigns, cardLevels, out string poolError);
+        Assert.NotNull(poolCatalog);
+        Assert.Empty(poolError);
+
+        Assert.True(poolCatalog.TryResolveCardSetId(campaignId: 0, out int normalSetId));
+        Assert.Equal(0, normalSetId);
+        Assert.True(poolCatalog.TryResolveCardSetId(campaignId: 100, out int campaignSetId));
+        Assert.Equal(100, campaignSetId);
+        Assert.False(poolCatalog.TryResolveCardSetId(campaignId: 999, out _));
+
+        var poolEffects = poolCatalog.GetPoolCardEffects(campaignSetId, effectCatalog);
+        TavernFirstCardMatchMode mode = TavernFirstCardAutoSLPolicy.ResolveMatchMode(
+            poolEffects,
+            TavernFirstCardTarget.Cook
+        );
+        Assert.Equal(TavernFirstCardMatchMode.CampaignFloorTwentyPercent, mode);
+        Assert.Equal("campaign-floor-20%", TavernFirstCardAutoSLPolicy.FormatMatchMode(mode));
+
+        Assert.True(effectCatalog.TryResolveCardEffects(31027, out var cookFloor20, out _));
+        Assert.True(effectCatalog.TryResolveCardEffects(31028, out var waitressFloor20, out _));
+        Assert.True(effectCatalog.TryResolveCardEffects(21001, out var cookSingle20, out _));
+        Assert.True(effectCatalog.TryResolveCardEffects(21002, out var cookFloor10, out _));
+
+        TavernFirstCardEvaluation retryEval = TavernFirstCardAutoSLPolicy.Evaluate(
+            [
+                new TavernCardCandidate(1, 31028, waitressFloor20),
+                new TavernCardCandidate(2, 21001, cookSingle20),
+                new TavernCardCandidate(3, 21002, cookFloor10),
+            ],
+            TavernFirstCardTarget.Cook,
+            mode
+        );
+        Assert.True(retryEval.ShouldRetry);
+        Assert.Empty(retryEval.Matches);
+
+        TavernFirstCardEvaluation acceptEval = TavernFirstCardAutoSLPolicy.Evaluate(
+            [
+                new TavernCardCandidate(1, 31028, waitressFloor20),
+                new TavernCardCandidate(2, 31027, cookFloor20),
+            ],
+            TavernFirstCardTarget.Cook,
+            mode
+        );
+        Assert.False(acceptEval.ShouldRetry);
+        Assert.Equal(31027, Assert.Single(acceptEval.Matches).MasterCardId);
+    }
+
+    [Fact]
+    public void Unmatchable_future_pool_fails_open_without_retrying()
+    {
+        var singleRoomOnly = new TavernCardEffect[]
+        {
+            new(targetType: 101, effectType: 20, effectParam: (int)TavernFirstCardTarget.Drink),
+            new(targetType: 101, effectType: 10, effectParam: 150),
+        };
+
+        TavernFirstCardMatchMode mode = TavernFirstCardAutoSLPolicy.ResolveMatchMode(
+            [singleRoomOnly],
+            TavernFirstCardTarget.Drink
+        );
+        Assert.Equal(TavernFirstCardMatchMode.UnmatchablePool, mode);
+        Assert.Equal("unmatchable-pool-fail-open", TavernFirstCardAutoSLPolicy.FormatMatchMode(mode));
+
+        TavernFirstCardEvaluation evaluation = TavernFirstCardAutoSLPolicy.Evaluate(
+            [new TavernCardCandidate(1, 5001, singleRoomOnly)],
+            TavernFirstCardTarget.Drink,
+            mode
+        );
+        Assert.False(evaluation.ShouldRetry);
+        Assert.Empty(evaluation.Matches);
+        Assert.Equal(TavernFirstCardMatchMode.UnmatchablePool, evaluation.MatchMode);
     }
 
     [Fact]
